@@ -213,13 +213,13 @@ class QQChannel(Channel):
             return
         request_id = f"{self.channel_id}:{msg_id}"
         # 当前实例携带自己的会话选择，历史和长期记忆仍可与其他入口共用。
-        message = InboundMessage(request_id, self.channel_id, target, self.session_id, text, InboundType.CHAT)
+        inbound_message = InboundMessage(request_id, self.channel_id, target, self.session_id, text, InboundType.CHAT)
         if request_id in self.replies:
             logger.info("忽略正在处理的重复 QQ 消息：%s", request_id)
             return
         reply = QQReply(target, msg_id)
         self.replies[request_id] = reply
-        self.submit(message)
+        self.submit(inbound_message)
 
     async def _send_text(self, reply: QQReply, text: str) -> None:
         """通过 SDK 发送被动纯文本回复，递增同一原始消息的发送序号。"""

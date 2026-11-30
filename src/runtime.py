@@ -55,10 +55,10 @@ class AgentRuntime:
         await self.channels.start()
         logger.info("AgentRuntime 已启动：model=%s cwd=%s", self.config.model, Path.cwd().resolve())
 
-    def submit(self, message: InboundMessage) -> None:
+    def submit(self, inbound_message: InboundMessage) -> None:
         """只创建和登记输入任务，提交后立即返回，不等待业务处理。"""
-        task = asyncio.create_task(self.message_processor.process_message(message), name=f"message-{message.channel_id}")
-        self.requests[task] = message
+        task = asyncio.create_task(self.message_processor.process_message(inbound_message), name=f"message-{inbound_message.channel_id}")
+        self.requests[task] = inbound_message
         task.add_done_callback(self.requests.pop)
 
     async def stop(self) -> None:

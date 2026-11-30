@@ -53,10 +53,11 @@ class TerminalChannel(Channel):
                     text = data["input"]
                     if not isinstance(text, str) or not isinstance(data.get("session_id", ""), str):
                         raise ValueError("input 和 session_id 必须为文本")
-                    message = InboundMessage(str(data.get("request_id") or uuid4().hex),
-                                             self.channel_id, target, data.get("session_id", ""), text,
-                                             InboundType(data["type"]))
-                    self.submit(message)
+                    inbound_message = InboundMessage(
+                        str(data.get("request_id") or uuid4().hex), self.channel_id, target,
+                        data.get("session_id", ""), text, InboundType(data["type"]),
+                    )
+                    self.submit(inbound_message)
                 except (ValueError, KeyError, TypeError) as error:
                     logger.warning("终端输入无效：%s", error)
                     await self.send(target, TextEvent(type=OutboundType.ERROR, text=f"输入未接受：{error}"))

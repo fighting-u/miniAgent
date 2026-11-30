@@ -122,15 +122,15 @@ class MessageDispatcher:
         """创建通道实例的注册表，启动前注册以支持即时回复。"""
         self.channels: dict[str, Channel] = {}
 
-    async def send(self, message: InboundMessage, event: OutboundEvent) -> bool:
+    async def send(self, inbound_message: InboundMessage, event: OutboundEvent) -> bool:
         """回填请求关联信息并发送；断线不会向上中断 Agent。"""
-        event.request_id = message.request_id
-        event.session_id = message.session_id
+        event.request_id = inbound_message.request_id
+        event.session_id = inbound_message.session_id
         try:
-            await self.channels[message.channel_id].send(message.reply_target, event)
+            await self.channels[inbound_message.channel_id].send(inbound_message.reply_target, event)
             return True
         except Exception:
             logger.warning("事件发送失败：request=%s session=%s channel=%s target=%s",
-                           message.request_id, message.session_id, message.channel_id,
-                           message.reply_target, exc_info=True)
+                           inbound_message.request_id, inbound_message.session_id, inbound_message.channel_id,
+                           inbound_message.reply_target, exc_info=True)
             return False

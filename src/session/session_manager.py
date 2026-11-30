@@ -120,26 +120,26 @@ class SessionManager:
         session = self.get(session_id)
         return deepcopy([serializable(item) for item in session.messages])
 
-    def get_binding(self, channel_id: str) -> str:
+    def get_binding(self, binding_key: str) -> str:
         """读取入口绑定；目标已被删除时清除绑定并恢复为空白。"""
-        session_id = self.bindings.get(channel_id, "")
+        session_id = self.bindings.get(binding_key, "")
         if session_id and not any(entry.id == session_id for entry in self.list_sessions()):
-            logger.warning("入口绑定的会话已不存在：channel_id=%s session_id=%s", channel_id, session_id)
-            self.bind(channel_id, "")
+            logger.warning("入口绑定的会话已不存在：binding_key=%s session_id=%s", binding_key, session_id)
+            self.bind(binding_key, "")
             return ""
         return session_id
 
-    def bind(self, channel_id: str, session_id: str) -> None:
+    def bind(self, binding_key: str, session_id: str) -> None:
         """保存入口选择，通过临时文件替换；空字符串表示下次打开空白会话。"""
-        if self.bindings.get(channel_id) == session_id:
+        if self.bindings.get(binding_key) == session_id:
             return
-        bindings = {**self.bindings, channel_id: session_id}
+        bindings = {**self.bindings, binding_key: session_id}
         self.root.mkdir(parents=True, exist_ok=True)
         temporary = self.bindings_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(bindings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(self.bindings_path)
         self.bindings = bindings
-        logger.info("已保存入口会话绑定：channel=%s session=%s", channel_id, session_id)
+        logger.info("已保存入口会话绑定：binding_key=%s session=%s", binding_key, session_id)
 
     def recover_pending_tools(self, session: Session) -> list[dict[str, Any]]:
         """由调用方取得会话占用，补齐中断工具调用结果并追加到内存历史。"""
@@ -213,7 +213,7 @@ class SessionManager:
         if session.persisted:
             storage.delete(session.path, self.root)
         self.sessions.pop(session_id)
-        for channel_id, selected in list(self.bindings.items()):
+        for binding_key, selected in list(self.bindings.items()):
             if selected == session_id:
-                self.bind(channel_id, "")
+                self.bind(binding_key, "")
         logger.info("已删除会话：%s", session_id)
