@@ -10,7 +10,7 @@ from websockets.exceptions import ConnectionClosed
 
 from src.ui.terminal_ui import TerminalUI
 from src.config import Config, DEFAULT_CONFIG_PATH
-from src.channels.base import InboundType, OutboundType, input_type
+from src.channels.base import InboundType, OutboundType
 
 
 class TerminalClient:
@@ -23,13 +23,13 @@ class TerminalClient:
         self.session_id = ""
         self.connection: Any = None
 
-    async def request(self, text: str = "", request_type: InboundType | None = None,
+    async def request(self, text: str = "", request_type: InboundType = InboundType.CHAT,
                       session_id: str | None = None) -> list[dict[str, Any]]:
         """发送文本或显式查询；查询成功后由客户端采用目标会话并渲染。"""
         request_id = uuid4().hex
         await self.connection.send(json.dumps({"request_id": request_id,
                                               "session_id": self.session_id if session_id is None else session_id,
-                                              "type": request_type if request_type is not None else input_type(text),
+                                              "type": request_type,
                                               "input": text}, ensure_ascii=False))
         events = []
         while True:

@@ -12,17 +12,11 @@ logger = logging.getLogger(__name__)
 
 
 class InboundType(str, Enum):
-    """区分普通对话、文本命令和客户端主动查询。"""
+    """区分用户输入文本和客户端主动查询。"""
 
-    CHAT = "chat"  # 普通问题，执行一轮 Agent。
-    COMMAND = "command"  # 斜杠命令，统一解析处理。
+    CHAT = "chat"  # 用户输入文本（普通问题、斜杠命令或审批答复）。
     GET_HISTORY = "get_history"  # 查询指定会话的历史快照。
     LIST_SESSIONS = "list_sessions"  # 查询可选择的会话列表。
-
-
-def input_type(text: str) -> InboundType:
-    """按文本前缀区分普通对话和斜杠命令，供各入口共用。"""
-    return InboundType.COMMAND if text.startswith("/") else InboundType.CHAT
 
 
 @dataclass
@@ -127,14 +121,6 @@ class MessageDispatcher:
     def __init__(self) -> None:
         """创建通道实例的注册表，启动前注册以支持即时回复。"""
         self.channels: dict[str, Channel] = {}
-
-    async def send_status(self, message: InboundMessage, text: str) -> None:
-        """向当前请求入口发送状态提示事件。"""
-        await self.send(message, TextEvent(type=OutboundType.STATUS, text=text))
-
-    async def send_done(self, message: InboundMessage) -> None:
-        """通知入口当前请求已结束。"""
-        await self.send(message, OutboundEvent(type=OutboundType.DONE))
 
     async def send(self, message: InboundMessage, event: OutboundEvent) -> bool:
         """回填请求关联信息并发送；断线不会向上中断 Agent。"""

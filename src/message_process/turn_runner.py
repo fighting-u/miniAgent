@@ -1,7 +1,6 @@
 import asyncio
 import logging
 from copy import deepcopy
-from functools import partial
 from pathlib import Path
 
 from openai import AsyncOpenAI
@@ -59,7 +58,6 @@ class TurnRunner:
     async def run_turn(self, inbound_message: InboundMessage) -> None:
         """由调用方取得会话占用后，先完成轮前恢复与压缩检测，再落盘输入并循环执行本轮。"""
         session = self.session_manager.get(inbound_message.session_id)
-        on_status = partial(self.session_manager.message_dispatcher.send_status, inbound_message)
         try:
             # 每次调用对应一个用户 turn，计划仅在本轮工具循环内共用，不跨 turn 保留。
             # 当前通道未提供工作目录，在 turn 入口取常驻进程的当前目录。
@@ -73,7 +71,7 @@ class TurnRunner:
                 session,
                 phase="pre_turn",
                 tools=available_tools,
-                on_status=on_status,
+                inbound_message=inbound_message,
             )
             # 在压缩后才加入用户输入，避免用户消息被压缩掉
             await self._append_turn_input(session, inbound_message.input)
@@ -114,7 +112,7 @@ class TurnRunner:
 
                 # 本轮需要下一次普通模型请求前，统一检测上下文是否达到自动压缩阈值。
                 await self.compactor.maybe_compact(
-                    session, phase="mid_turn", tools=available_tools, on_status=on_status
+                    session, phase="mid_turn", tools=available_tools, inbound_message=inbound_message
                 )
         except BaseException:
             # todo: 正常请求超出上下文时，该ui提示

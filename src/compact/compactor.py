@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from openai import APIStatusError
 
+from src.channels.base import InboundMessage, OutboundType, TextEvent
 from src.common.common import extract_total_tokens, log_llm_usage, truncate_middle_to_budget
 from src.prompt.compact import *
 from src.prompt.developer import SYSTEM_PROMPT
@@ -178,7 +179,7 @@ class ContextCompactor:
         *,
         phase: str,
         tools: Sequence[dict[str, Any]],
-        on_status: Callable[[str], Awaitable[None]] | None = None,
+        inbound_message: InboundMessage,
     ) -> bool:
         """供轮前和轮内调用，在非空历史达到阈值时安装一次摘要并通知状态。"""
         if not session.persisted or not session.messages:
@@ -196,11 +197,13 @@ class ContextCompactor:
             limit,
             effective_window,
         )
-        if on_status is not None:
-            await on_status("上下文接近窗口上限，正在自动压缩...")
+        await self.session_manager.message_dispatcher.send(
+            inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文接近窗口上限，正在自动压缩...")
+        )
         await self.compact(session, phase=phase)
-        if on_status is not None:
-            await on_status("上下文已自动压缩。")
+        await self.session_manager.message_dispatcher.send(
+            inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文已自动压缩。")
+        )
         return True
 
     async def compact(self, session: Session, *, phase: str) -> None:

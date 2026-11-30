@@ -112,14 +112,18 @@ class MessageProcessor:
             raise ValueError("/compact 暂不接受额外参数。")
         session = self.session_manager.get(message.session_id) if message.session_id else None
         if session is None or not session.persisted or not session.messages:
-            await self.session_manager.message_dispatcher.send_status(message, "当前会话还没有可压缩的历史。")
+            await self.session_manager.message_dispatcher.send(
+                message, TextEvent(type=OutboundType.STATUS, text="当前会话还没有可压缩的历史。")
+            )
             return
         requester_id = get_owner_id(message.channel_id, message.reply_target)
         if not await self._acquire_session(message, session, requester_id):
             return
         try:
             async with self.max_concurrent_requests:
-                await self.session_manager.message_dispatcher.send_status(message, "正在压缩上下文...")
+                await self.session_manager.message_dispatcher.send(
+                    message, TextEvent(type=OutboundType.STATUS, text="正在压缩上下文...")
+                )
                 tokens_before_compact = session.token_usage.total_reported_tokens
                 try:
                     self.session_manager.recover_pending_tools(session)
@@ -132,13 +136,18 @@ class MessageProcessor:
                 )
         finally:
             self.session_manager.release_session_lock(session)
-        await self.session_manager.message_dispatcher.send_status(message, f"上下文已压缩。\n\n{usage_text}")
+        await self.session_manager.message_dispatcher.send(
+            message, TextEvent(type=OutboundType.STATUS, text=f"上下文已压缩。\n\n{usage_text}")
+        )
 
-    async def _command(self, message: InboundMessage) -> None:
-        """统一识别并处理所有斜杠命令；菜单在客户端展示，文件与压缩操作由常驻端执行。"""
-        command, _, argument = message.input.partition(" ")
-        argument = argument.strip()
+    async def _try_command(self, message: InboundMessage) -> bool:
+        """若首词匹配已知斜杠命令则执行并返回 True，否则返回 False 交由普通对话处理。"""
+        parts = message.input.split(maxsplit=1)
+        command = parts[0]
+        argument = parts[1] if len(parts) > 1 else ""
         if command == "/new":
+            if argument:
+                raise ValueError("/new 暂不接受额外参数。")
             await self._select_session(message, "", "新会话")
         elif command == "/compact":
             await self._compact(message, argument)
@@ -161,9 +170,12 @@ class MessageProcessor:
             self.session_manager.delete(session_id)
             if session_id == message.session_id:
                 await self._select_session(message, "", "当前会话已删除，已开启新会话")
-            await self.session_manager.message_dispatcher.send_status(message, "已删除所选会话。")
+            await self.session_manager.message_dispatcher.send(
+                message, TextEvent(type=OutboundType.STATUS, text="已删除所选会话。")
+            )
         else:
-            raise ValueError("未知命令，可用命令：/new、/resume、/compact、/delete、/q")
+            return False
+        return True
 
     async def _chat(self, message: InboundMessage) -> None:
         """处理审批答复或执行聊天轮次，轮次结束后发送用量摘要。"""
@@ -203,7 +215,7 @@ class MessageProcessor:
         await self.session_manager.message_dispatcher.send(message, TextEvent(type=OutboundType.USAGE_SUMMARY, text=usage_text))
 
     async def process_message(self, inbound_message: InboundMessage) -> None:
-        """按输入类型分发，普通聊天优先匹配当前会话的待审批请求。"""
+        """按输入类型分发；用户输入优先匹配已知斜杠命令，其余交由聊天与审批流程处理。"""
         try:
             inbound_message.input = inbound_message.input.strip()
             match inbound_message.type:
@@ -211,12 +223,13 @@ class MessageProcessor:
                     await self._history(inbound_message)
                 case InboundType.LIST_SESSIONS:
                     await self._list_sessions(inbound_message)
-                case InboundType.COMMAND:
-                    await self._command(inbound_message)
                 case InboundType.CHAT if inbound_message.input:
-                    await self._chat(inbound_message)
+                    if not await self._try_command(inbound_message):
+                        await self._chat(inbound_message)
         except Exception as error:
             logger.exception("请求处理失败：request=%s session=%s", inbound_message.request_id, inbound_message.session_id)
             await self.session_manager.message_dispatcher.send(inbound_message, TextEvent(type=OutboundType.ERROR, text=str(error)))
         finally:
-            await self.session_manager.message_dispatcher.send_done(inbound_message)
+            await self.session_manager.message_dispatcher.send(
+                inbound_message, OutboundEvent(type=OutboundType.DONE)
+            )
