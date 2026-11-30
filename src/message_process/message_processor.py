@@ -147,7 +147,7 @@ class MessageProcessor:
         argument = parts[1] if len(parts) > 1 else ""
         if command == "/new":
             if argument:
-                raise ValueError("/new 暂不接受额外参数。")
+                raise ValueError("/new 是开启新对话命令，不接受额外参数。")
             await self._select_session(inbound_message, "", "新会话")
         elif command == "/compact":
             await self._compact(inbound_message, argument)
