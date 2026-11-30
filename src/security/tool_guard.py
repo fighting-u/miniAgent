@@ -2,7 +2,7 @@ import asyncio
 import logging
 from typing import Any
 
-from src.channels.base import InboundMessage, MessageDispatcher
+from src.channels.base import InboundMessage, MessageDispatcher, OutboundType, TextEvent
 from src.config import Config
 from src.session.session import Session
 from src.tools.local_tools import resolve_path
@@ -93,7 +93,7 @@ async def request_tool_approval(
         session.pending_approval = pending_approval
         try:
             sent = await message_dispatcher.send(
-                inbound_message, {"type": "request_approval", "text": f"模型请求调用工具 {tool_name} ，参数：{arguments}\n请输入 yes 或 no进行审核"}
+                inbound_message, TextEvent(type=OutboundType.REQUEST_APPROVAL, text=f"模型请求调用工具 {tool_name} ，参数：{arguments}\n请输入 yes 或 no进行审核")
             )
             if not sent:
                 return "该工具请求敏感，需用户审核，但审核提示发送失败，工具未执行。"

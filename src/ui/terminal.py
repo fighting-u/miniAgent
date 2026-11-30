@@ -10,7 +10,7 @@ from websockets.exceptions import ConnectionClosed
 
 from src.ui.terminal_ui import TerminalUI
 from src.config import Config, DEFAULT_CONFIG_PATH
-from src.channels.base import InboundType, input_type
+from src.channels.base import InboundType, OutboundType, input_type
 
 
 class TerminalClient:
@@ -38,19 +38,19 @@ class TerminalClient:
                 continue
             events.append(event)
             kind = event["type"]
-            if kind == "session_created":
+            if kind == OutboundType.SESSION_CREATED:
                 # 首次创建只保存 ID；输入已在本地展示，不清屏或重复回显。
                 self.session_id = event["session_id"]
-            elif kind in {"session", "session_history"}:
+            elif kind in (OutboundType.SESSION, OutboundType.SESSION_HISTORY):
                 self.session_id = event["session_id"]
                 if self.ui is None:
                     self.ui = TerminalUI(event.get("model", ""), event.get("workdir"))
                 self.ui.show_session(event["items"], event["title"])
-            elif kind == "items":
+            elif kind == OutboundType.ITEMS:
                 self.ui.show_items(event["items"])
-            elif kind in {"error", "status"}:
+            elif kind in (OutboundType.ERROR, OutboundType.STATUS):
                 print(event["text"])
-            elif kind == "request_approval":
+            elif kind == OutboundType.REQUEST_APPROVAL:
                 print(event["text"])
                 answer = (await self.ui.read_input()).strip()
                 while answer not in {"yes", "no"}:
@@ -61,9 +61,9 @@ class TerminalClient:
                     "type": InboundType.CHAT,
                     "input": answer,
                 }))
-            elif kind == "usage_summary":
+            elif kind == OutboundType.USAGE_SUMMARY:
                 print(event["text"])
-            elif kind == "done":
+            elif kind == OutboundType.DONE:
                 return events
 
     async def run(self) -> None:
@@ -83,7 +83,7 @@ class TerminalClient:
                     break
                 if text in {"/resume", "/delete"}:
                     events = await self.request(request_type=InboundType.LIST_SESSIONS)
-                    entries = next((event["sessions"] for event in events if event["type"] == "sessions"), [])
+                    entries = next((event["sessions"] for event in events if event["type"] == OutboundType.SESSIONS), [])
                     selected = await self.ui.choose_session(entries, action="删除" if text == "/delete" else "恢复")
                     if selected is None:
                         continue

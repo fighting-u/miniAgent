@@ -4,7 +4,9 @@ from pathlib import Path
 
 from openai import AsyncOpenAI
 
-from src.channels.base import InboundMessage, InboundType
+from src.channels.base import (
+    InboundMessage, InboundType, OutboundEvent, OutboundType, SessionEvent, SessionListEvent, TextEvent,
+)
 from src.compact.compactor import ContextCompactor
 from src.config import Config
 from src.hook.hook import HookManager
@@ -64,7 +66,7 @@ class MessageProcessor:
             self.session_manager.bind(message.channel_id, "")
         message.session_id = session_id
         await self.session_manager.message_dispatcher.send(
-            message, {"type": "session", "title": title, "items": items, "model": self.config.model, "workdir": str(Path.cwd().resolve())}
+            message, SessionEvent(type=OutboundType.SESSION, title=title, items=items, model=self.config.model, workdir=str(Path.cwd().resolve()))
         )
         logger.info("入口已选择会话：channel=%s session=%s", message.channel_id, session_id)
 
@@ -74,21 +76,21 @@ class MessageProcessor:
         items = await self.session_manager.history(message.session_id)
         await self.session_manager.message_dispatcher.send(
             message,
-            {
-                "type": "session_history",
-                "title": "会话历史" if message.session_id else "新会话",
-                "items": items,
-                "model": self.config.model,
-                "workdir": str(Path.cwd().resolve()),
-            },
+            SessionEvent(
+                type=OutboundType.SESSION_HISTORY,
+                title="会话历史" if message.session_id else "新会话",
+                items=items,
+                model=self.config.model,
+                workdir=str(Path.cwd().resolve()),
+            ),
         )
 
     async def _list_sessions(self, message: InboundMessage) -> None:
         """发送会话列表，不创建会话或改变入口选择。"""
         entries = self.session_manager.list_sessions()
-        if await self.session_manager.message_dispatcher.send(message, {"type": "sessions", "sessions": entries}):
+        if await self.session_manager.message_dispatcher.send(message, SessionListEvent(sessions=entries)):
             owner_id = get_owner_id(message.channel_id, message.reply_target)
-            self.session_choices[owner_id] = [entry["id"] for entry in entries]
+            self.session_choices[owner_id] = [entry.id for entry in entries]
 
     async def _acquire_session(self, message: InboundMessage, session: Session, requester_id: str) -> bool:
         """尝试取得会话占用；冲突时按同来源忙碌或其他来源占用发送中文提示。"""
@@ -96,11 +98,11 @@ class MessageProcessor:
             return True
         if session.owner_id == requester_id:
             logger.warning("会话正在处理请求：session_id=%s requester_id=%s", session.id, requester_id)
-            await self.session_manager.message_dispatcher.send(message, {"type": "error", "text": "当前会话正在处理请求，请稍后再试。"})
+            await self.session_manager.message_dispatcher.send(message, TextEvent(type=OutboundType.ERROR, text="当前会话正在处理请求，请稍后再试。"))
         else:
             logger.warning("会话占用冲突：session_id=%s 请求人=%s 会话当前的owner=%s", session.id, requester_id, session.owner_id)
             await self.session_manager.message_dispatcher.send(
-                message, {"type": "error", "text": f"该会话已被 {session.owner_id} 占用，请稍后再试。"}
+                message, TextEvent(type=OutboundType.ERROR, text=f"该会话已被 {session.owner_id} 占用，请稍后再试。")
             )
         return False
 
@@ -187,7 +189,7 @@ class MessageProcessor:
             if not message.session_id:
                 message.session_id = session.id
                 # 首次创建只回传 ID，入口保存标识，不刷新界面或回显用户消息。
-                await self.session_manager.message_dispatcher.send(message, {"type": "session_created"})
+                await self.session_manager.message_dispatcher.send(message, OutboundEvent(type=OutboundType.SESSION_CREATED))
             async with self.max_concurrent_requests:
                 self.session_manager.bind(message.channel_id, session.id)
                 self.hook_manager.trigger("PreUserPromptSubmit", Path.cwd().resolve())
@@ -198,11 +200,10 @@ class MessageProcessor:
                 )
         finally:
             self.session_manager.release_session_lock(session)
-        await self.session_manager.message_dispatcher.send(message, {"type": "usage_summary", "text": usage_text})
+        await self.session_manager.message_dispatcher.send(message, TextEvent(type=OutboundType.USAGE_SUMMARY, text=usage_text))
 
     async def process_message(self, inbound_message: InboundMessage) -> None:
         """按输入类型分发，普通聊天优先匹配当前会话的待审批请求。"""
-        # todo: 优化done事件，event类型
         try:
             inbound_message.input = inbound_message.input.strip()
             match inbound_message.type:
@@ -216,6 +217,6 @@ class MessageProcessor:
                     await self._chat(inbound_message)
         except Exception as error:
             logger.exception("请求处理失败：request=%s session=%s", inbound_message.request_id, inbound_message.session_id)
-            await self.session_manager.message_dispatcher.send(inbound_message, {"type": "error", "text": str(error)})
+            await self.session_manager.message_dispatcher.send(inbound_message, TextEvent(type=OutboundType.ERROR, text=str(error)))
         finally:
             await self.session_manager.message_dispatcher.send_done(inbound_message)

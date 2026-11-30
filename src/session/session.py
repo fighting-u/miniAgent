@@ -13,6 +13,15 @@ def get_owner_id(channel_id: str, reply_target: str) -> str:
 
 
 @dataclass
+class SessionEntry:
+    """会话列表中的一项，供入口展示和选择，不暴露存储路径。"""
+
+    id: str  # 会话标识，即 JSONL 文件名。
+    updated_at: float  # 最近写入时间戳（文件修改时间）。
+    preview: str  # 首条用户输入的截断预览。
+
+
+@dataclass
 class SessionTokenUsage:
     """保存用于窗口判断的主请求计数，以及会话已记录的实际消耗。"""
 

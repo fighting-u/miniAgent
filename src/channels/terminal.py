@@ -1,12 +1,12 @@
 import json
 import logging
-from typing import Any
+from dataclasses import asdict
 from uuid import uuid4
 
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from src.channels.base import Channel, InboundMessage, InboundType, Submit
+from src.channels.base import Channel, InboundMessage, InboundType, OutboundEvent, OutboundType, Submit, TextEvent
 
 
 # 终端连接生命周期和协议错误的日志。
@@ -59,16 +59,16 @@ class TerminalChannel(Channel):
                     self.submit(message)
                 except (ValueError, KeyError, TypeError) as error:
                     logger.warning("终端输入无效：%s", error)
-                    await self.send(target, {"type": "error", "text": f"输入未接受：{error}"})
-                    await self.send(target, {"type": "done"})
+                    await self.send(target, TextEvent(type=OutboundType.ERROR, text=f"输入未接受：{error}"))
+                    await self.send(target, OutboundEvent(type=OutboundType.DONE))
         except ConnectionClosed:
             logger.info("终端连接已断开：%s/%s", self.channel_id, target)
         finally:
             self.connections.pop(target, None)
 
-    async def send(self, reply_target: str, event: dict[str, Any]) -> None:
-        """将输出事件编码后发送给对应终端连接。"""
-        await self.connections[reply_target].send(json.dumps(event, ensure_ascii=False))
+    async def send(self, reply_target: str, event: OutboundEvent) -> None:
+        """将输出事件序列化为 JSON 后发送给对应终端连接。"""
+        await self.connections[reply_target].send(json.dumps(asdict(event), ensure_ascii=False))
 
     async def stop(self) -> None:
         """关闭监听和全部终端连接，等待接收任务退出。"""

@@ -9,13 +9,13 @@ from typing import Any
 from uuid6 import uuid7
 
 from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
-from src.channels.base import InboundMessage, MessageDispatcher
+from src.channels.base import InboundMessage, ItemsEvent, MessageDispatcher
 from src.common.common import extract_total_tokens
 from src.config import PROJECT_ROOT, Config
 from src.memory.memory import memory_catalog
 from src.models.registry import get_model_info
 from src.session import storage
-from src.session.session import Session
+from src.session.session import Session, SessionEntry
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
 
 # 会话加载、入口绑定和历史管理的诊断日志。
@@ -89,10 +89,11 @@ class SessionManager:
             logger.info("首次输入已准备会话：%s", session.id)
         return session
 
-    def list_sessions(self) -> list[dict[str, Any]]:
+    def list_sessions(self) -> list[SessionEntry]:
         """返回最近写入优先的会话列表，不暴露存储路径。"""
         return [
-            {"id": entry["path"].stem, "updated_at": entry["updated_at"], "preview": entry["preview"]} for entry in storage.list_sessions(self.root)
+            SessionEntry(id=entry["path"].stem, updated_at=entry["updated_at"], preview=entry["preview"])
+            for entry in storage.list_sessions(self.root)
         ]
 
     def try_acquire_session_lock(self, session: Session, requester_id: str) -> bool:
@@ -122,7 +123,7 @@ class SessionManager:
     def get_binding(self, channel_id: str) -> str:
         """读取入口绑定；目标已被删除时清除绑定并恢复为空白。"""
         session_id = self.bindings.get(channel_id, "")
-        if session_id and not any(entry["id"] == session_id for entry in self.list_sessions()):
+        if session_id and not any(entry.id == session_id for entry in self.list_sessions()):
             logger.warning("入口绑定的会话已不存在：channel_id=%s session_id=%s", channel_id, session_id)
             self.bind(channel_id, "")
             return ""
@@ -168,7 +169,7 @@ class SessionManager:
             {**item, "output": output_preview} if output_preview is not None else serializable(item)
             for item in items
         ]
-        await self.message_dispatcher.send(inbound_message, {"type": "items", "items": event_items})
+        await self.message_dispatcher.send(inbound_message, ItemsEvent(items=event_items))
 
     def record_usage(self, session: Session, source: str, usage: Any) -> None:
         """持久化响应实际报告的 token 用量并更新内存基准与累计数；缺 usage 时不编造记录。"""

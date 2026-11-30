@@ -7,7 +7,10 @@ from typing import Any
 
 from websockets.asyncio.client import connect
 
-from src.channels.base import Channel, InboundMessage, Submit, input_type
+from src.channels.base import (
+    Channel, InboundMessage, ItemsEvent, OutboundEvent, OutboundType, SessionEvent, SessionListEvent, Submit, TextEvent,
+    input_type,
+)
 
 
 # QQ 鉴权、网关生命周期和私聊消息转换的诊断日志；不记录凭据和请求头。
@@ -241,56 +244,55 @@ class QQChannel(Channel):
         if result is None:
             raise RuntimeError("QQ 工具摘要发送未返回结果，可能请求超时")
 
-    async def send(self, reply_target: str, event: dict[str, Any]) -> None:
+    async def send(self, reply_target: str, event: OutboundEvent) -> None:
         """把 Runtime 事件转为私聊文本，工具按批发送，助手回答在 done 时发送。"""
-        reply = self.replies[event["request_id"]]
+        reply = self.replies[event.request_id]
         if reply.target != reply_target:
             raise ValueError("QQ 回复目标与原始消息不匹配")
-        event_type = event["type"]
-        if event_type == "session_created":
-            # 首次创建只保存 ID，不发送 QQ 提示或回显用户消息。
-            self.session_id = event["session_id"]
-        elif event_type == "items":
-            for item in event["items"]:
-                if item.get("role") == "assistant" and item.get("type") == "message":
-                    for part in item.get("content", []):
-                        text = part.get("text") if part.get("type") == "output_text" else part.get("refusal")
-                        if text:
-                            reply.texts.append(text)
-                elif item.get("type") == "function_call":
-                    reply.calls.append(QQToolCall(item["call_id"], item["name"], _argument_preview(item["arguments"])))
-                elif item.get("type") == "function_call_output":
-                    for call in reply.calls:
-                        if call.call_id == item["call_id"]:
-                            call.result = _preview(item["output"])
-                            break
-                    else:
-                        logger.warning("QQ 工具结果缺少对应请求：request=%s call_id=%s", event["request_id"], item["call_id"])
-                elif item.get("type") == "web_search_call":
-                    # 托管搜索随模型响应完成，只有状态时直接展示该状态。
-                    action = json.dumps(item.get("action", {}), ensure_ascii=False, separators=(",", ":"))
-                    status = f"状态 {item['status']}" if item.get("status") else "未提供结果详情"
-                    reply.calls.append(QQToolCall(None, "web_search", _preview(action), _preview(status)))
-            await self._send_tool_summary(reply)
-        elif event_type == "session":
-            self.session_id = event["session_id"]
-            await self._send_text(reply, f"{event['title']}：{event['session_id']}")
-        elif event_type == "sessions":
-            entries = event["sessions"]
-            lines = [f"{number}. {entry['preview']}" for number, entry in enumerate(entries, start=1)]
-            if lines:
-                lines.append("回复 /resume 编号 恢复会话，例如：/resume 1")
-            await self._send_text(reply, "\n".join(lines) or "暂无历史会话。")
-        elif event_type in {"status", "error", "request_approval"}:
-            await self._send_text(reply, event["text"])
-        elif event_type == "usage_summary":
-            if reply.texts:
-                reply.texts.append(event["text"])
-        elif event_type == "done":
-            try:
-                await self._send_text(reply, "\n\n".join(reply.texts))
-            finally:
-                self.replies.pop(event["request_id"], None)
+        match event:
+            case OutboundEvent(type=OutboundType.SESSION_CREATED):
+                # 首次创建只保存 ID，不发送 QQ 提示或回显用户消息。
+                self.session_id = event.session_id
+            case ItemsEvent():
+                for item in event.items:
+                    if item.get("role") == "assistant" and item.get("type") == "message":
+                        for part in item.get("content", []):
+                            text = part.get("text") if part.get("type") == "output_text" else part.get("refusal")
+                            if text:
+                                reply.texts.append(text)
+                    elif item.get("type") == "function_call":
+                        reply.calls.append(QQToolCall(item["call_id"], item["name"], _argument_preview(item["arguments"])))
+                    elif item.get("type") == "function_call_output":
+                        for call in reply.calls:
+                            if call.call_id == item["call_id"]:
+                                call.result = _preview(item["output"])
+                                break
+                        else:
+                            logger.warning("QQ 工具结果缺少对应请求：request=%s call_id=%s", event.request_id, item["call_id"])
+                    elif item.get("type") == "web_search_call":
+                        # 托管搜索随模型响应完成，只有状态时直接展示该状态。
+                        action = json.dumps(item.get("action", {}), ensure_ascii=False, separators=(",", ":"))
+                        status = f"状态 {item['status']}" if item.get("status") else "未提供结果详情"
+                        reply.calls.append(QQToolCall(None, "web_search", _preview(action), _preview(status)))
+                await self._send_tool_summary(reply)
+            case SessionEvent(type=OutboundType.SESSION):
+                self.session_id = event.session_id
+                await self._send_text(reply, f"{event.title}：{event.session_id}")
+            case SessionListEvent():
+                lines = [f"{number}. {entry.preview}" for number, entry in enumerate(event.sessions, start=1)]
+                if lines:
+                    lines.append("回复 /resume 编号 恢复会话，例如：/resume 1")
+                await self._send_text(reply, "\n".join(lines) or "暂无历史会话。")
+            case TextEvent(type=OutboundType.STATUS | OutboundType.ERROR | OutboundType.REQUEST_APPROVAL):
+                await self._send_text(reply, event.text)
+            case TextEvent(type=OutboundType.USAGE_SUMMARY):
+                if reply.texts:
+                    reply.texts.append(event.text)
+            case OutboundEvent(type=OutboundType.DONE):
+                try:
+                    await self._send_text(reply, "\n\n".join(reply.texts))
+                finally:
+                    self.replies.pop(event.request_id, None)
 
     async def stop(self) -> None:
         """取消并等待网关与心跳，关闭 SDK HTTP 连接。"""

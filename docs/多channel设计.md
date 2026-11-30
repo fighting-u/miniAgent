@@ -109,6 +109,113 @@ class InboundMessage:
 
 channel_id 与 reply_target 共同确定返回地址：一个终端通道可以监听多个客户端连接，因此只使用 channel_id 不足以定位回复目标。
 
+todo: 
+### 事件约定
+
+> 2026-11-29 方案已确认，2026-11-30 已实现：`MessageDispatcher` / `Channel.send` 的 `dict` 魔法值事件重构为 `OutboundType` 枚举 + 数据类；会话列表项为 `src/session/session.py` 的 `SessionEntry(id, updated_at, preview)`。
+
+#### 现有事件清单
+
+| type | 负载字段 | 生产者 | 终端客户端处理 | QQ 处理 |
+| --- | --- | --- | --- | --- |
+| session | title, items, model, workdir | MessageProcessor._select_session（/new、/resume N、/delete 当前会话） | 更新 session_id，按需创建 UI，重绘历史 | 更新 session_id，发送“title：id” |
+| session_history | title, items, model, workdir | MessageProcessor._history（GET_HISTORY） | 同 session | 不会收到 |
+| sessions | sessions: list[{id, updated_at, preview}] | MessageProcessor._list_sessions | run() 从返回事件取列表做菜单 | 渲染编号列表 |
+| session_created | 无，依赖信封 session_id | MessageProcessor._chat | 仅保存 session_id | 仅保存 session_id |
+| items | items: list[dict] | SessionManager.persist_and_dispatch_items（TurnRunner、ToolManager 调用） | show_items | 缓存回答，按批发送工具摘要 |
+| status | text | MessageDispatcher.send_status（MessageProcessor._compact/_command，TurnRunner 的 on_status → 压缩器） | print | 发送文本 |
+| error | text | MessageProcessor._acquire_session、process_message 异常；TerminalChannel._receive 输入无效 | print | 发送文本 |
+| request_approval | text | tool_guard.request_tool_approval | 打印并读取 yes/no 回发 | 发送文本 |
+| usage_summary | text | MessageProcessor._chat | print | 有回答时拼到回答末尾 |
+| done | 无 | MessageDispatcher.send_done（process_message 的 finally）；TerminalChannel._receive 输入无效 | 结束本次 request 循环 | 合并发送回答并清理 reply |
+
+信封字段：MessageDispatcher.send 当前合并 request_id、session_id、channel_id、reply_target；两端实际只读取 request_id、session_id。
+
+#### 抽象设计
+
+按负载形状分组，而不是一个类型一个类；无负载的事件直接使用基类。放在 `src/channels/base.py`，与 InboundType / InboundMessage 对称。
+
+```python
+class OutboundType(str, Enum):
+    """通道输出事件类型，与 InboundType 对应。"""
+
+    SESSION = "session"  # 会话切换，入口更新 session_id 并重绘。
+    SESSION_HISTORY = "session_history"  # 只读历史快照。
+    SESSIONS = "sessions"  # 会话列表。
+    SESSION_CREATED = "session_created"  # 首次聊天创建会话，只回传 ID。
+    ITEMS = "items"  # 已落盘的模型输出、工具结果等消息项。
+    STATUS = "status"  # 状态提示。
+    ERROR = "error"  # 错误提示。
+    REQUEST_APPROVAL = "request_approval"  # 工具审批请求。
+    USAGE_SUMMARY = "usage_summary"  # 本轮用量摘要。
+    DONE = "done"  # 本次请求结束。
+
+
+@dataclass(kw_only=True)
+class OutboundEvent:
+    """所有输出事件的基类；SESSION_CREATED、DONE 无负载，直接使用。"""
+
+    type: OutboundType  # 事件类型。
+    request_id: str = ""  # 关联请求，由 MessageDispatcher 发送前回填。
+    session_id: str = ""  # 所属会话，由 MessageDispatcher 发送前回填。
+
+
+@dataclass(kw_only=True)
+class TextEvent(OutboundEvent):
+    """STATUS / ERROR / REQUEST_APPROVAL / USAGE_SUMMARY：只携带展示文本。"""
+
+    text: str  # 展示给用户的文本。
+
+
+@dataclass(kw_only=True)
+class ItemsEvent(OutboundEvent):
+    """ITEMS：已持久化的消息项，供入口按需展示。"""
+
+    type: OutboundType = OutboundType.ITEMS
+    items: list[dict[str, Any]]  # 已序列化的原始消息项。
+
+
+@dataclass(kw_only=True)
+class SessionEvent(OutboundEvent):
+    """SESSION / SESSION_HISTORY：会话切换或只读历史快照。"""
+
+    title: str  # 展示标题。
+    items: list[dict[str, Any]]  # 历史消息项。
+    model: str  # 当前模型名，终端首次创建 UI 使用。
+    workdir: str  # 常驻端工作目录，终端首次创建 UI 使用。
+
+
+@dataclass(kw_only=True)
+class SessionListEvent(OutboundEvent):
+    """SESSIONS：可选择的会话列表。"""
+
+    type: OutboundType = OutboundType.SESSIONS
+    sessions: list[dict[str, Any]]  # {id, updated_at, preview} 列表。
+```
+
+约定：
+
+- `Channel.send(reply_target, event: OutboundEvent)`、`MessageDispatcher.send(message, event: OutboundEvent)`；dispatcher 回填 request_id、session_id 后交给通道，不再合并 channel_id、reply_target（两端均未使用）。
+- 进程内只传数据类；TerminalChannel 发送时 `json.dumps(asdict(event))` 序列化，str 枚举直接输出字符串值，WebSocket 协议内容不变（除去两个未使用的信封字段）。
+- 终端客户端仍接收 JSON dict，不反序列化成数据类，只把字符串字面量换成 OutboundType 常量比较。
+- 分组类允许 `TextEvent(type=OutboundType.ITEMS)` 这类误用，换取类数量少；需要严格约束时再改为一类型一类、type 用 ClassVar 固定。
+
+#### 改动范围
+
+| 文件 | 函数 | 改动 |
+| --- | --- | --- |
+| src/channels/base.py | 新增 OutboundType 及 4 个数据类；Channel.send；MessageDispatcher.send / send_status / send_done | 签名改为 OutboundEvent，send 回填信封字段，删除 todo 注释 |
+| src/channels/terminal.py | TerminalChannel._receive、send | 输入无效时构造 TextEvent(ERROR) 和 OutboundEvent(DONE)；send 使用 asdict 序列化 |
+| src/channels/qq.py | QQChannel.send | 按 event.type 分支，改为属性访问 |
+| src/message_process/message_processor.py | _select_session、_history、_list_sessions、_acquire_session、_chat、process_message | 构造对应数据类替代 dict |
+| src/session/session_manager.py | persist_and_dispatch_items | 构造 ItemsEvent |
+| src/security/tool_guard.py | request_tool_approval | 构造 TextEvent(REQUEST_APPROVAL) |
+| src/ui/terminal.py | TerminalClient.request、run | 字符串字面量换成 OutboundType 常量 |
+
+不改动：turn_runner.py（通过 send_status 间接使用）、compactor.py、tool_manager.py（只透传 dispatcher）；按当前要求不改测试和其他文档。
+
+
+
 ### 3.2 Agent 事件与分发
 
 Agent 产出业务事件，AgentRuntime 为输出补充 request_id、session_id、channel_id、reply_target 等关联信息。Agent 不负责选择通道或维护连接。当前 items 事件保存原始消息项和可选 model_name；permission 事件由外层回填 allowed，再恢复生成器。
