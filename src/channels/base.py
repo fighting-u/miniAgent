@@ -26,7 +26,7 @@ class InboundMessage:
     request_id: str  # 本次输入的请求标识。
     channel_id: str  # 接收输入的通道实例标识。
     reply_target: str  # 通道内部的连接或聊天目标。
-    session_id: str  # 本次输入所属会话；首次连接时允许为空。
+    session_id: str  # 本次输入所属会话；首次连接或/new后第一次为空。
     input: str  # 普通问题或斜杠命令。
     type: InboundType  # 请求目的；历史和列表查询不使用 input。
 

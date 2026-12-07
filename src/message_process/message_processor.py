@@ -163,7 +163,8 @@ class MessageProcessor:
             await self._select_session(inbound_message, choices[number - 1], "已恢复会话")
         elif command == "/delete":
             session_id, _, confirmation = argument.partition(" ")
-            if confirmation != "confirm":
+            # todo: 太粗糙了
+            if confirmation != "confirm": 
                 raise ValueError("删除前需要客户端二次确认。")
             if any(task is not asyncio.current_task() and request.session_id == session_id for task, request in self.requests.items()):
                 raise ValueError("该会话仍有等待或执行中的请求，请稍后删除。")
@@ -218,6 +219,7 @@ class MessageProcessor:
         """按输入类型分发；用户输入优先匹配已知斜杠命令，其余交由聊天与审批流程处理。"""
         try:
             inbound_message.input = inbound_message.input.strip()
+            # todo ：加会话路由绑定方法，非cli需要进行；就看binding; 不然后面无法区分session_id为空是新对话窗口，还是只是qq未填充
             match inbound_message.type:
                 case InboundType.GET_HISTORY:
                     await self._history(inbound_message)

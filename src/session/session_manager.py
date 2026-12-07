@@ -97,6 +97,7 @@ class SessionManager:
 
     def try_acquire_session_lock(self, session: Session, requester_id: str) -> bool:
         """同步判断并登记占用；执行中（含同来源）或其他来源未过期时直接拒绝，不等待。"""
+        # 因为是协程，所以不会出现多线程抢夺同一把锁的风险，所以其实没有加锁
         if math.isinf(session.expires_at):
             return False
         if session.owner_id and session.owner_id != requester_id and session.expires_at > monotonic():
