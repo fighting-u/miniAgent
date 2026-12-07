@@ -5,7 +5,7 @@ from typing import Any
 from src.channels.base import InboundMessage, MessageDispatcher, OutboundType, TextEvent
 from src.config import Config
 from src.session.session import Session
-from src.tools.local_tools import resolve_path
+from src.tools.local_tools import check_remove_item, deletion_entry, resolve_path
 from src.tools.tool import ToolContext
 
 
@@ -15,7 +15,6 @@ logger = logging.getLogger(__name__)
 
 # 第一重闸门的 PowerShell 高危命令关键词组，同组关键词全部命中时直接拒绝执行。
 DENY_LIST = [
-    ("remove-item", "c:\\"),
     ("format-volume",),
     ("clear-disk",),
     ("initialize-disk",),
@@ -24,17 +23,10 @@ DENY_LIST = [
     ("shutdown"),
 ]
 
-# PowerShell 命令同时包含这组关键词时，需要审批。
-POWERSHELL_APPROVAL_KEYWORDS = ("remove-item", "-recurse")
-
-def check_powershell_sensitive_command(command: str) -> bool:
-    """忽略大小写判断 PowerShell 命令是否同时包含删除和递归关键词。"""
-    normalized_command = command.casefold()
-    return all(keyword in normalized_command for keyword in POWERSHELL_APPROVAL_KEYWORDS)
-
-
 def check_powershell_deny_command(command: str) -> str | None:
     """忽略大小写检查命令是否包含某条硬拒绝规则的全部关键词。"""
+    if feedback := check_remove_item(command):
+        return feedback
     normalized_command = command.casefold()
     for keywords in DENY_LIST:
         if all(keyword in normalized_command for keyword in keywords):
@@ -46,6 +38,20 @@ def is_outside_allowed_dirs(path: str | None, config: Config, context: ToolConte
     """以本轮工作目录解析指定路径，判断它是否在所有允许目录之外。"""
     resolved_path = resolve_path(path if path is not None else ".", context)
     return not any(resolved_path.is_relative_to(root) for root in (context.cwd, *config.allowed_dirs))
+
+
+def delete_requires_approval(args: dict[str, Any], config: Config, context: ToolContext) -> bool:
+    """逐项检查实际要删除的目录项，任一路径越界就审批整批请求。"""
+    roots = (context.cwd, *config.allowed_dirs)
+    for path in args.get("paths", []):
+        try:
+            entry = deletion_entry(path, context)
+        except (ValueError, TypeError):
+            # 没有有效目录项的参数交给删除工具逐项报错。
+            continue
+        if not any(entry.is_relative_to(root) for root in roots):
+            return True
+    return False
 
 
 # 第二重闸门的敏感操作规则，命中后需要进入用户审批流程。
@@ -68,9 +74,9 @@ PERMISSION_RULES = [
         "message": "工作目录在允许范围之外",
     },
     {
-        "tools": ["powershell"],
-        "check": lambda args, _config, _context: check_powershell_sensitive_command(str(args.get("command", ""))),
-        "message": "PowerShell 递归删除操作",
+        "tools": ["delete_paths"],
+        "check": delete_requires_approval,
+        "message": "删除列表包含允许目录之外的文件或目录",
     },
 ]
 

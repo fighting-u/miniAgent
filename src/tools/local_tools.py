@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 from datetime import datetime
 from pathlib import Path
 import subprocess
@@ -22,6 +23,14 @@ if TYPE_CHECKING:
 
 # 当前模块使用的日志记录器。
 logger = logging.getLogger(__name__)
+
+
+def check_remove_item(command: str) -> str | None:
+    """忽略大小写拦截含 Remove-Item 的命令文本，并给出可用的删除方式。"""
+    if "remove-item" in command.casefold():
+        return ("当前 PowerShell 工具不支持 Remove-Item。删除文件可用 [System.IO.File]::Delete($path)，"
+                "删除文件或目录请使用 delete_paths。")
+    return None
 
 
 def resolve_path(path: str, context: ToolContext) -> Path:
@@ -93,6 +102,9 @@ def resolve_codex_executable() -> Path:
 def run_powershell(command: str, workdir: str | None = None, *, timeout: int,
                    allowed_dirs: tuple[Path, ...], context: ToolContext) -> ToolResult:
     """在 MXC 沙箱内执行 PowerShell，允许读写配置的目录、用户审批通过的workdir和本次工作目录cwd。"""
+    if feedback := check_remove_item(command):
+        logger.warning("已拦截 PowerShell 命令：%s", feedback)
+        return text_result(feedback, is_error=True)
     try:
         cwd = resolve_path(workdir if workdir is not None else ".", context)
         roots = dict.fromkeys((*allowed_dirs, context.cwd.resolve(), cwd))
@@ -206,6 +218,43 @@ def run_write(path: str, content: str, *, context: ToolContext) -> ToolResult:
         return text_result(f"已向 {file_path} 写入 {len(content)} 个字符")
     except Exception as error:
         return text_result(str(error), is_error=True)
+
+
+def deletion_entry(path: str, context: ToolContext) -> Path:
+    """解析父目录并保留末级名称，让删除和审批都针对该目录项本身。主要是针对快捷方式这种，只删除快捷方式而不是指向的实际文件/文件夹"""
+    entry = Path(path)
+    if not entry.name or entry.name == "..":
+        raise ValueError("请指定要删除的文件名或目录名")
+    return resolve_path(str(entry.parent), context) / entry.name
+
+
+def run_delete_paths(paths: list[str], recursive: bool = False, *, context: ToolContext) -> ToolResult:
+    """逐项删除文件或目录，只有显式开启递归时才删除非空目录。"""
+    if not isinstance(paths, list) or not paths or type(recursive) is not bool:
+        logger.warning("删除参数无效，paths 应为非空列表，recursive 应为布尔值")
+        return text_result("paths 必须为非空路径列表，recursive 必须为布尔值", is_error=True)
+    messages = []
+    failed = False
+    for path in paths:
+        try:
+            target = deletion_entry(path, context)
+            info = target.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                # Windows 目录联接只删除入口，不能递归进入它指向的目录。
+                reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                if recursive and not reparse:
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
+            else:
+                target.unlink()
+            messages.append(f"已删除：{target}")
+        except (OSError, ValueError, TypeError) as error:
+            failed = True
+            message = f"删除失败：{path}：{error}"
+            messages.append(message)
+            logger.warning(message)
+    return text_result("\n".join(messages), is_error=failed)
 
 
 def run_edit(path: str, old_text: str, new_text: str, *, context: ToolContext) -> ToolResult:
@@ -395,6 +444,23 @@ def register_local_tools(registry: "ToolManager", config: Config) -> None:
             "required": ["path", "content"],
             "additionalProperties": False,
         },
+        uses_context=True,
+    )
+
+    registry.register_local_tool(
+        name="delete_paths",
+        func=run_delete_paths,
+        description="逐项删除文件或空目录。删除非空目录需显式传入 recursive=true。",
+        parameters={
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
+                "recursive": {"type": "boolean", "default": False},
+            },
+            "required": ["paths"],
+            "additionalProperties": False,
+        },
+        strict=False,
         uses_context=True,
     )
 

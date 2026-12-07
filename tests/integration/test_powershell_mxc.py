@@ -30,7 +30,14 @@ class PowerShellMxcTest(unittest.TestCase):
             self.assertEqual(json.loads(read.content[0].text)["stdout"].splitlines(), ["probe", "probe"])
 
             # 使用会话中相同的位置参数、逗号分隔的绝对路径和 -Force。
-            deleted = run(f"Remove-Item {paths} -Force -ErrorAction Stop")
+            blocked = run(f"rEmOvE-iTeM {paths} -Force -ErrorAction Stop")
+            self.assertTrue(blocked.is_error)
+            self.assertIn("delete_paths", blocked.content[0].text)
+            for target in targets:
+                self.assertTrue(target.exists(), target)
+
+            deleted = run(f"$ErrorActionPreference='Stop'; foreach ($path in @({paths})) "
+                          "{ [System.IO.File]::Delete($path) }")
             self.assertFalse(deleted.is_error, deleted.content)
             for target in targets:
                 self.assertFalse(target.exists(), target)
