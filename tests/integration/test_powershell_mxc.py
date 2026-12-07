@@ -3,6 +3,7 @@ import time
 import unittest
 from functools import partial
 
+from src.config import PROJECT_ROOT
 from src.tools.local_tools import Plan, run_powershell
 from src.tools.tool import ToolContext
 from tests.temp_workspace import temporary_workspace
@@ -10,6 +11,29 @@ from tests.temp_workspace import temporary_workspace
 
 class PowerShellMxcTest(unittest.TestCase):
     """直接调用本机 MXC 工具，测试目录由宿主统一清理。"""
+
+    def test_project_files_create_read_delete(self):
+        """只授权项目目录，在不同 MXC 调用间创建、读取并按绝对路径批量删除文件。"""
+        with temporary_workspace(".tmp-mxc-") as directory:
+            targets = [directory / "第一篇面经.md", directory / "第二篇面经.md"]
+            paths = ", ".join("'" + str(target).replace("'", "''") + "'" for target in targets)
+            run = partial(run_powershell, context=ToolContext(Plan(), PROJECT_ROOT),
+                          timeout=30, allowed_dirs=(PROJECT_ROOT,))
+
+            created = run(f"Set-Content -LiteralPath {paths} -Value 'probe' -Encoding UTF8 -ErrorAction Stop")
+            self.assertFalse(created.is_error, created.content)
+            for target in targets:
+                self.assertEqual(target.read_text(encoding="utf-8-sig").strip(), "probe")
+
+            read = run(f"Get-Content -LiteralPath {paths} -ErrorAction Stop")
+            self.assertFalse(read.is_error, read.content)
+            self.assertEqual(json.loads(read.content[0].text)["stdout"].splitlines(), ["probe", "probe"])
+
+            # 使用会话中相同的位置参数、逗号分隔的绝对路径和 -Force。
+            deleted = run(f"Remove-Item {paths} -Force -ErrorAction Stop")
+            self.assertFalse(deleted.is_error, deleted.content)
+            for target in targets:
+                self.assertFalse(target.exists(), target)
 
     def test_directory_permissions(self):
         """三个授权来源均可读写，未授权的兄弟目录不能读写。"""

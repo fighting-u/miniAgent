@@ -7,6 +7,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 import subprocess
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 from functools import partial
 
@@ -40,23 +41,53 @@ def run_get_current_time() -> ToolResult:
     return text_result(datetime.now().astimezone().isoformat(timespec="seconds"))
 
 
-def resolve_codex_executable() -> Path:
-    """优先使用 PATH 中的原生 Codex，否则从 npm 全局安装目录定位原生程序。"""
-    executable = shutil.which("codex.exe")
-    if executable:
-        return Path(executable)
+def _is_codex_executable(path: Path) -> bool:
+    """按文件名和大于 1 MiB 的约定筛选原生 Codex，排除小型转发程序。"""
+    return (path.is_absolute() and path.name.lower() == "codex.exe"
+            and path.is_file() and path.stat().st_size > 1024 * 1024)
 
-    launcher = shutil.which("codex.cmd")
-    if not launcher:
-        raise FileNotFoundError("PATH 中找不到 codex.exe 或 npm 启动器 codex.cmd")
-    package = Path(launcher).parent / "node_modules/@openai/codex"
-    for pattern in ("node_modules/@openai/codex-win32-*/vendor/*-pc-windows-msvc/bin/codex.exe",
-                    "vendor/*-pc-windows-msvc/bin/codex.exe"):
-        for binary in package.glob(pattern):
-            if binary.is_file():
-                logger.debug("使用 npm 安装的原生 Codex：%s", binary)
-                return binary
-    raise FileNotFoundError(f"已找到 {launcher}，但在 {package} 中找不到原生 codex.exe")
+
+def _find_codex_executable() -> Path:
+    """先按 where 的顺序筛选命令入口，再搜索 npm 全局安装的 @openai 包。"""
+    result = subprocess.run(["where.exe", "codex"], capture_output=True)
+    for line in result.stdout.decode("oem").splitlines():
+        binary = Path(line)
+        if _is_codex_executable(binary):
+            logger.debug("从命令搜索路径找到 Codex：%s", binary)
+            return binary
+
+    logger.info("命令搜索路径中没有符合条件的 codex.exe，转查 npm 全局包目录")
+    npm = shutil.which("npm")
+    if npm:
+        result = subprocess.run([npm, "root", "-g"], capture_output=True)
+        if result.returncode == 0:
+            package_dir = Path(result.stdout.decode("utf-8").strip()) / "@openai"
+            for binary in package_dir.rglob("codex.exe"):
+                if _is_codex_executable(binary):
+                    logger.info("从 npm 全局包目录找到 Codex：%s", binary)
+                    return binary
+        else:
+            logger.warning("npm root -g 执行失败：%s", result.stderr.decode("utf-8", errors="replace").strip())
+    message = "本项目的命令行工具依赖 Codex 沙箱，未找到可用的 codex.exe，请先安装 Codex CLI。"
+    logger.error(message)
+    raise FileNotFoundError(message)
+
+
+def resolve_codex_executable() -> Path:
+    """复用本机缓存的 Codex 路径，首次使用或缓存失效时重新定位并保存。"""
+    cache = PROJECT_ROOT / ".codex-path.txt"
+    if cache.is_file():
+        binary = Path(cache.read_text(encoding="utf-8").strip())
+        if _is_codex_executable(binary):
+            return binary
+        logger.info("Codex 路径缓存已失效，重新查找：%s", binary)
+
+    binary = _find_codex_executable()
+    # 在同一目录写好再替换，避免并发读取到半截路径。
+    with NamedTemporaryFile(dir=cache.parent, mode="w", encoding="utf-8", delete=False) as temporary:
+        temporary.write(str(binary))
+    Path(temporary.name).replace(cache)
+    return binary
 
 
 def run_powershell(command: str, workdir: str | None = None, *, timeout: int,
