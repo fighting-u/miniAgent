@@ -38,7 +38,7 @@ class OutboundType(str, Enum):
     SESSION_HISTORY = "session_history"  # 只读历史快照。
     SESSIONS = "sessions"  # 会话列表。
     SESSION_CREATED = "session_created"  # 首次聊天创建会话，只回传 ID。
-    ITEMS = "items"  # 已落盘的模型输出、工具结果等消息项。
+    ITEMS = "items"  # 供渠道展示的模型输出、工具结果等消息项。
     STATUS = "status"  # 状态提示。
     ERROR = "error"  # 错误提示。
     REQUEST_APPROVAL = "request_approval"  # 工具审批请求。
@@ -64,7 +64,7 @@ class TextEvent(OutboundEvent):
 
 @dataclass(kw_only=True)
 class ItemsEvent(OutboundEvent):
-    """ITEMS：已持久化的消息项，供入口按需展示。"""
+    """ITEMS：供入口按需展示的消息项，发送时可能尚未写入历史。"""
 
     type: OutboundType = OutboundType.ITEMS
     items: list[dict[str, Any]]  # 已序列化的原始消息项。

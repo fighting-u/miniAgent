@@ -1,4 +1,4 @@
-from asyncio import Future, Lock
+from asyncio import Future, Lock, Task
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -6,6 +6,7 @@ from typing import Any
 from aiorwlock import RWLock
 
 from src.models.registry import ModelInfo
+
 
 def get_owner_id(channel_id: str, reply_target: str) -> str:
     """将通道实例和回复目标编码为唯一来源标识，后续扩展只调整此函数。"""
@@ -30,6 +31,19 @@ class SessionTokenUsage:
     total_reported_tokens: int = 0  # 该会话总历史消耗的token数，包括主请求与压缩，长期记忆检索和提取的不包括
 
 
+class TurnInterrupted(Exception):
+    """检查点发现中断请求，退出当前聊天或手动压缩。"""
+
+
+@dataclass
+class TurnContext:
+    """本轮工作和中断处理方共享的临时状态。"""
+
+    task: Task[bool] | None  # 业务退出后清空，避免超时取消打断 DONE。
+    pending_initial_input: str | None  # 尚未记录的首条用户原文，手动压缩为 None。
+    stop_requested: bool = False  # 首次中断置位，由中断处理方接手会话释放。
+
+
 @dataclass
 class Session:
     """单个会话的内存结构"""
@@ -50,8 +64,15 @@ class Session:
     token_usage: SessionTokenUsage = field(default_factory=SessionTokenUsage)  # 主请求窗口计数基准与累计实际消耗。
     summary_index: int | None = None  # 最近一次 compacted 末项摘要在有效历史中的位置；无压缩时为 None。
     model_info: ModelInfo | None = None  # 本会话当前使用的模型静态元信息，支持按会话切换模型。
+    active_turn: TurnContext | None = None  # 中断补记完成前仍占用会话。
 
     @property
     def id(self) -> str:
         """使用 JSONL 文件名中的 UUID 作为会话标识。"""
         return self.path.stem
+
+
+def check_stop(session: Session) -> None:
+    """在压缩、召回、模型和工具批次的检查点结束已中断的轮次。"""
+    if session.active_turn.stop_requested:
+        raise TurnInterrupted

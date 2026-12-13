@@ -62,12 +62,23 @@ class AgentRuntime:
         task.add_done_callback(self.requests.pop)
 
     async def stop(self) -> None:
-        """停止通道、完成请求和后台任务后关闭工具和模型客户端，允许启动失败后调用。"""
+        """并发中断所有活跃会话，等待请求和后台任务退出后关闭通道及共享资源。"""
+        self.message_processor.closing = True
+
         try:
             try:
-                await self.channels.stop()
-            finally:
+                sessions = [session for session in self.session_manager.sessions.values() if session.active_turn is not None]
+                results = await asyncio.gather(
+                    *(self.message_processor.interrupt_turn(session) for session in sessions),
+                    return_exceptions=True,
+                )
+                for session, result in zip(sessions, results):
+                    if isinstance(result, BaseException):
+                        logger.error("关闭时中断会话失败：session=%s", session.id, exc_info=result)
+                # 已有 /stop 仍由其原请求补记，通道保持可用直到所有 DONE 发出。
                 await self._drain()
+            finally:
+                await self.channels.stop()
         finally:
             try:
                 await self.tool_manager.stop()
@@ -77,12 +88,12 @@ class AgentRuntime:
 
     async def _drain(self) -> None:
         """等待已接受请求和后台记忆任务，保持客户端可用到最后。"""
-        # todo: 不该等待，而是直接中断一样的效果，或者直接cancel，如果不方便走100ms超时的话
-        while self.requests:
-            await asyncio.gather(*list(self.requests), return_exceptions=True)
         if self.background_tasks:
             results = await asyncio.gather(*self.background_tasks, return_exceptions=True)
             for result in results:
                 if isinstance(result, BaseException):
                     logger.warning("后台记忆提取任务未正常完成：%s", result)
             self.background_tasks.clear()
+        # 等待后台任务期间也可能收到请求，最后收齐关闭提示和各自的 DONE。
+        while self.requests:
+            await asyncio.gather(*list(self.requests), return_exceptions=True)

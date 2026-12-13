@@ -368,7 +368,7 @@ def persist_turn_input(session: Session, items: list[dict[str, str]]) -> None:
 def recover_pending_tools(session: Session) -> list[dict[str, Any]]:
     """为中断且未落盘结果的调用补充未确认说明并一次批量落盘，不重新执行任何工具。"""
     results = [
-        to_openai_tool_output(call_id, text_result("上次运行中断，未保存此工具的执行结果；是否执行及其效果无法确认。请根据当前用户请求重新判断，不要假定工具已成功。", is_error=True))
+        to_openai_tool_output(call_id, text_result("上次运行发生异常退出，未保存此工具的执行结果；是否执行及其效果无法确认。请根据当前用户请求重新判断，不要假定工具已成功。", is_error=True))
         for call_id in session.pending_calls
     ]
     append_items(session, results, is_error=True)

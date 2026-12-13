@@ -11,12 +11,15 @@ from src.compact.compactor import ContextCompactor
 from src.config import Config
 from src.hook.hook import HookManager
 from src.message_process.turn_runner import TurnRunner
-from src.session.session import Session, get_owner_id
+from src.session.session import Session, TurnContext, TurnInterrupted, get_owner_id
 from src.session.session_manager import SessionManager
 from src.tools.tool_manager import ToolManager
 
 # 记录请求处理和会话选择情况。
 logger = logging.getLogger(__name__)
+
+# 发出中断信号后，给原请求收集工具结果的宽限时间（秒）。
+STOP_GRACE_SECONDS = 0.1
 
 
 class MessageProcessor:
@@ -41,6 +44,7 @@ class MessageProcessor:
         self.hook_manager = hook_manager  # 触发用户输入前的 Hook。
         self.max_concurrent_requests = asyncio.Semaphore(config.max_concurrent_requests)  # 请求并发上限。
         self.requests = requests
+        self.closing: bool = False  # 关闭期间阻止已提交但尚未开始的请求启动新轮次。
         # todo: 后面应限制，/resume no必须紧跟着/resume出现
         self.session_choices: dict[str, list[str]] = {}  # 各入口最近展示的编号顺序，不随会话更新时间改变。
         self.turn_runner = TurnRunner(
@@ -106,6 +110,58 @@ class MessageProcessor:
             )
         return False
 
+    async def _stop(self, inbound_message: InboundMessage) -> None:
+        """按当前会话和来源处理停止命令，无需申请聊天并发名额。"""
+        session = self.session_manager.sessions.get(inbound_message.session_id)
+        if session is None or session.active_turn is None:
+            status = "当前没有正在执行的任务"
+        else:
+            requester_id = get_owner_id(inbound_message.channel_id, inbound_message.reply_target)
+            if session.owner_id != requester_id:
+                logger.warning("拒绝跨来源中断：session=%s requester=%s", session.id, requester_id)
+                await self.session_manager.message_dispatcher.send(
+                    inbound_message, TextEvent(type=OutboundType.ERROR, text=f"该会话已被 {session.owner_id} 占用，请稍后再试。")
+                )
+                return
+            status = await self.interrupt_turn(session)
+        await self.session_manager.message_dispatcher.send(
+            inbound_message, TextEvent(type=OutboundType.STATUS, text=status)
+        )
+
+    async def interrupt_turn(self, session: Session) -> str:
+        """等待原请求退出后补记历史并释放会话。"""
+        turn = session.active_turn
+        # Runtime 筛选活跃会话后，原请求可能在 gather 调度本协程前结束。
+        if turn is None:
+            return "当前没有正在执行的任务"
+        if turn.stop_requested:
+            return "正在中断"
+
+        # 首次让出控制权前固定原任务并接手会话释放。重复中断不会再次取消。
+        task = turn.task
+        assert task is not None
+        turn.stop_requested = True
+        logger.info("请求中断：session=%s", session.id)
+        _, pending = await asyncio.wait({task}, timeout=STOP_GRACE_SECONDS)
+        if pending:
+            # 原任务退出业务时会清空 task，保护正在发送的错误反馈和 DONE。
+            if turn.task is task:
+                logger.info("中断宽限期结束，取消原请求：session=%s", session.id)
+                task.cancel()
+            await asyncio.wait({task})
+
+        try:
+            # 可能原请求发生异常，比如磁盘写入失败，那么中断也不能进行了，前面就已经出问题了
+            if not task.cancelled() and not task.result():
+                logger.warning("原请求执行失败，跳过中断补记：session=%s", session.id)
+                return "原请求执行失败"
+            
+            self.session_manager.record_interrupted_turn(session)
+            logger.info("中断补记完成：session=%s", session.id)
+            return "已中断"
+        finally:
+            self.session_manager.release_session_lock(session)
+
     async def _compact(self, inbound_message: InboundMessage, argument: str) -> None:
         """手动压缩当前会话的完整有效历史，不递增 turn_id 也不创建空会话文件。"""
         if argument:
@@ -117,25 +173,37 @@ class MessageProcessor:
             )
             return
         requester_id = get_owner_id(inbound_message.channel_id, inbound_message.reply_target)
-        if not await self._acquire_session(inbound_message, session, requester_id):
+        if self.max_concurrent_requests.locked():
+            logger.warning("手动压缩时请求并发已达上限：session=%s", session.id)
+            await self.session_manager.message_dispatcher.send(
+                inbound_message, TextEvent(type=OutboundType.STATUS, text="当前请求太多，请稍后再试。")
+            )
             return
-        try:
-            async with self.max_concurrent_requests:
+        async with self.max_concurrent_requests:
+            if not await self._acquire_session(inbound_message, session, requester_id):
+                return
+            try:
+                self.session_manager.recover_pending_tools(session)
+                session.active_turn = TurnContext(task=asyncio.current_task(), pending_initial_input=None)
                 await self.session_manager.message_dispatcher.send(
                     inbound_message, TextEvent(type=OutboundType.STATUS, text="正在压缩上下文...")
                 )
                 tokens_before_compact = session.token_usage.total_reported_tokens
-                try:
-                    self.session_manager.recover_pending_tools(session)
-                    await self.compactor.compact(session, phase="manual")
-                except BaseException:
-                    self.session_manager.reload(session)
-                    raise
+                await self.compactor.compact(session, phase="manual")
                 usage_text = self.compactor.format_usage_summary(
                     session, tokens_before_compact, tools=self.tool_manager.get_schemas()
                 )
-        finally:
-            self.session_manager.release_session_lock(session)
+            except TurnInterrupted:
+                return
+            except Exception:
+                self.session_manager.reload(session)
+                raise
+            finally:
+                turn = session.active_turn
+                if turn is not None and turn.stop_requested:
+                    turn.task = None
+                else:
+                    self.session_manager.release_session_lock(session)
         await self.session_manager.message_dispatcher.send(
             inbound_message, TextEvent(type=OutboundType.STATUS, text=f"上下文已压缩。\n\n{usage_text}")
         )
@@ -145,7 +213,11 @@ class MessageProcessor:
         parts = inbound_message.input.split(maxsplit=1)
         command = parts[0]
         argument = parts[1] if len(parts) > 1 else ""
-        if command == "/new":
+        if command == "/stop":
+            if argument:
+                raise ValueError("/stop 暂不接受额外参数。")
+            await self._stop(inbound_message)
+        elif command == "/new":
             if argument:
                 raise ValueError("/new 是开启新对话命令，不接受额外参数。")
             await self._select_session(inbound_message, "", "新会话")
@@ -184,6 +256,8 @@ class MessageProcessor:
         requester_id = get_owner_id(inbound_message.channel_id, inbound_message.reply_target)
         session = self.session_manager.sessions.get(inbound_message.session_id)
         if session is not None and session.owner_id == requester_id and session.pending_approval is not None:
+            if session.active_turn.stop_requested:
+                return  # 已进入中断处理，忽略迟到的审批答复。
             approval = session.pending_approval
             if inbound_message.input in {"yes", "no"} and not approval.done():
                 approval.set_result(inbound_message.input == "yes")
@@ -207,24 +281,42 @@ class MessageProcessor:
                 # 获取会话锁失败
                 return
             try:
-                if not inbound_message.session_id:
-                    inbound_message.session_id = session.id
+                created = not inbound_message.session_id
+                inbound_message.session_id = session.id
+                self.session_manager.bind(inbound_message.channel_id, session.id)
+                # recover_pending_tools是针对异常程序退出，非正常中断的处理，如进程强制结束，结果工具结果还没写入
+                self.session_manager.recover_pending_tools(session)
+                session.active_turn = TurnContext(task=asyncio.current_task(), pending_initial_input=inbound_message.input)
+                if created:
                     # 首次创建只回传 ID，入口保存标识，不刷新界面或回显用户消息。
                     await self.session_manager.message_dispatcher.send(inbound_message, OutboundEvent(type=OutboundType.SESSION_CREATED))
-                self.session_manager.bind(inbound_message.channel_id, session.id)
                 self.hook_manager.trigger("PreUserPromptSubmit", Path.cwd().resolve())
                 tokens_before_turn = session.token_usage.total_reported_tokens
                 await self.turn_runner.run_turn(inbound_message)
                 usage_text = self.compactor.format_usage_summary(
                     session, tokens_before_turn, tools=self.tool_manager.get_schemas()
                 )
+            except TurnInterrupted:
+                return
             finally:
-                self.session_manager.release_session_lock(session)
+                # 捕获执行了except也会执行finally，所以会先执行finally再执行except中的return
+                turn = session.active_turn
+                if turn is not None and turn.stop_requested:
+                    turn.task = None
+                else:
+                    self.session_manager.release_session_lock(session)
         await self.session_manager.message_dispatcher.send(inbound_message, TextEvent(type=OutboundType.USAGE_SUMMARY, text=usage_text))
 
-    async def process_message(self, inbound_message: InboundMessage) -> None:
-        """按输入类型分发；用户输入优先匹配已知斜杠命令，其余交由聊天与审批流程处理。"""
+    async def process_message(self, inbound_message: InboundMessage) -> bool:
+        """先分发命令，再处理聊天与审批。返回 False 表示请求失败，阻止中断方盲目补写。"""
         try:
+            if self.closing:
+                logger.info("服务关闭中，拒绝请求：request=%s", inbound_message.request_id)
+                await self.session_manager.message_dispatcher.send(
+                    inbound_message, TextEvent(type=OutboundType.STATUS, text="服务正在关闭，请稍后再试。")
+                )
+                return False
+            
             inbound_message.input = inbound_message.input.strip()
             # todo ：加会话路由绑定方法，非cli需要进行；就看binding; 不然后面无法区分session_id为空是新对话窗口，还是只是qq未填充
             match inbound_message.type:
@@ -235,9 +327,11 @@ class MessageProcessor:
                 case InboundType.CHAT if inbound_message.input:
                     if not await self._try_command(inbound_message):
                         await self._chat(inbound_message)
+            return True
         except Exception as error:
             logger.exception("请求处理失败：request=%s session=%s", inbound_message.request_id, inbound_message.session_id)
             await self.session_manager.message_dispatcher.send(inbound_message, TextEvent(type=OutboundType.ERROR, text=str(error)))
+            return False
         finally:
             await self.session_manager.message_dispatcher.send(
                 inbound_message, OutboundEvent(type=OutboundType.DONE)

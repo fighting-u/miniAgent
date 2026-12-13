@@ -32,6 +32,7 @@ class TerminalClient:
                                               "type": request_type,
                                               "input": text}, ensure_ascii=False))
         events = []
+        # TODO：将输入与收包并发处理，支持聊天期间发送 /stop，并按 request_id 分发各请求的事件。
         while True:
             event = json.loads(await self.connection.recv())
             if event.get("request_id", request_id) != request_id:

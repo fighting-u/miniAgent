@@ -10,13 +10,14 @@ from uuid6 import uuid7
 
 from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
 from src.channels.base import InboundMessage, ItemsEvent, MessageDispatcher
-from src.common.common import extract_total_tokens
+from src.common.common import extract_total_tokens, to_openai_tool_output
 from src.config import PROJECT_ROOT, Config
 from src.memory.memory import memory_catalog
 from src.models.registry import get_model_info
 from src.session import storage
 from src.session.session import Session, SessionEntry
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
+from src.tools.tool import text_result
 
 # 会话加载、入口绑定和历史管理的诊断日志。
 logger = logging.getLogger(__name__)
@@ -34,7 +35,7 @@ class SessionManager:
         """接收会话目录和配置，保存占用保留秒数，一次读取绑定，历史按需加载。"""
         self.root = root  # 会话 JSONL 和 bindings 文件所在目录。
         self.config = config  # 构建会话开头的目录权限和长期记忆说明。
-        self.message_dispatcher = message_dispatcher  # 将已落盘的消息分发给来源通道。
+        self.message_dispatcher = message_dispatcher  # 向来源通道分发消息事件。
         # 启动时校验默认模型已声明上下文窗口，供新建或加载会话初始化 model_info。
         self.default_model_info = get_model_info(config.model)
         # 写入和恢复都接受基础消息，以及配置中各托管工具对应的调用记录。
@@ -109,7 +110,8 @@ class SessionManager:
         return True
 
     def release_session_lock(self, session: Session) -> None:
-        """当前轮正常结束后设置保留期，不覆盖其他来源的占用。"""
+        """正常结束或中断补记完成后清除轮次，保留原来源的占用期限。"""
+        session.active_turn = None
         session.expires_at = monotonic() + self.session_owner_ttl
         logger.info("会话执行结束，保留占用 %s 秒：session_id=%s owner_id=%s", self.session_owner_ttl, session.id, session.owner_id)
 
@@ -158,22 +160,49 @@ class SessionManager:
             content = RECALLED_MEMORY_PROMPT.format(memories=recalled_memories)
             items.append({"type": "message", "role": "developer", "content": content})
         # todo: 召回应该发事件，以后完善
-        session.messages.extend(items)
         storage.persist_turn_input(session, items if session.persisted else [*session.messages, *items])
+        session.messages.extend(items)
+        session.active_turn.pending_initial_input = None
 
-    async def persist_and_dispatch_items(
+    def record_interrupted_turn(self, session: Session) -> None:
+        """原请求退出后补齐历史，最后记录一次供下一轮模型读取的中断说明。"""
+        turn = session.active_turn
+        if turn.pending_initial_input is not None:
+            user = {"type": "message", "role": "user", "content": turn.pending_initial_input}
+            self.append_turn_input(session, user, recalled_memories="")
+        else:
+            # 上轮遗留项已在接收时恢复，已启动批次在退出前配齐结果。
+            for call_id in list(session.pending_calls):
+                output = text_result("本次中断，工具未执行", is_error=True)
+                self.record_items(session, [to_openai_tool_output(call_id, output)], is_error=True)
+
+        self.record_items(session, [{
+            "type": "message",
+            "role": "developer",
+            "content": (
+                "上一次操作被中断。请先查看已有工具结果。对于结果未知的调用，"
+                "工具可能已完成、只执行了部分操作或仍在运行。"
+                "重试前请先核实实际状态，避免重复修改文件或产生其他重复副作用。"
+            ),
+        }])
+
+    def record_items(
         self,
-        inbound_message: InboundMessage,
         session: Session,
         items: list[Any],
         *,
         model_name: str | None = None,
         is_error: bool | None = None,
-        output_preview: str | None = None,
     ) -> None:
-        """由调用方取得会话占用，按原顺序批量落盘消息条目，再序列化并发送给来源通道。"""
+        """同步落盘普通消息，成功后按相同顺序更新内存历史。"""
         # todo: 落盘也是协程异步比较好吧？
         storage.append_items(session, items, model_name=model_name, is_error=is_error, message_types=self.message_types)
+        session.messages.extend(items)
+
+    async def dispatch_items(
+        self, inbound_message: InboundMessage, items: list[Any], *, output_preview: str | None = None,
+    ) -> None:
+        """序列化并发送展示事件，工具预览仅替换事件中的输出。"""
         event_items = [{**item, "output": output_preview} if output_preview is not None else serializable(item) for item in items]
         await self.message_dispatcher.send(inbound_message, ItemsEvent(items=event_items))
 
@@ -201,7 +230,7 @@ class SessionManager:
         session.token_usage.total_reported_tokens = new_total
 
     def reload(self, session: Session) -> None:
-        """执行中断后从已落盘记录重建同一会话的状态，保留来源占用信息；未落盘会话直接跳过。"""
+        """执行出错后从已落盘记录重建同一会话的状态，保留来源占用信息；未落盘会话直接跳过。"""
         if not session.persisted:
             return
         loaded = storage.load(session.path, message_types=self.message_types)
@@ -216,6 +245,8 @@ class SessionManager:
     def delete(self, del_session_id: str) -> None:
         """删除没有执行中任务的会话，并清除所有指向该会话的持久化绑定。"""
         session = self.get(del_session_id)
+        if session.active_turn is not None:
+            raise ValueError("该会话仍在执行或处理中断，请稍后删除。")
         if session.persisted:
             storage.delete(session.path, self.root)
         self.sessions.pop(del_session_id)
