@@ -215,6 +215,7 @@ class ContextCompactor:
         # 猜测原因1.本来配置的最大窗口就不是真的最大窗口；2.预估不准确，尽量多地保留
         while True:
             try:
+                # TODO(中断 01)：每次摘要请求前检查，覆盖自动压缩、手动压缩和超窗重试。
                 response = await self.client.responses.create(
                     model=session.model_info.name, instructions=SYSTEM_PROMPT, input=compaction_messages
                 )
@@ -239,6 +240,7 @@ class ContextCompactor:
                     len(compaction_messages) - 1,
                 )
 
+        # TODO(中断 02)：摘要返回后检查，已中断就保留当前窗口，跳过校验与安装。
         summary_text = (response.output_text or "").strip()
         if response.status != "completed" or not summary_text:
             self.session_manager.record_usage(session, "compact", response.usage)

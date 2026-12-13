@@ -77,6 +77,7 @@ class AgentRuntime:
 
     async def _drain(self) -> None:
         """等待已接受请求和后台记忆任务，保持客户端可用到最后。"""
+        # todo: 不该等待，而是直接中断一样的效果，或者直接cancel，如果不方便走100ms超时的话
         while self.requests:
             await asyncio.gather(*list(self.requests), return_exceptions=True)
         if self.background_tasks:

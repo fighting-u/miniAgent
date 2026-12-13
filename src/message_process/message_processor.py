@@ -191,19 +191,26 @@ class MessageProcessor:
             # 审批期间的输入到此为止，finally 仍会发送 done 以清理通道回复记录。
             return
 
-        # 接受时固定目标会话，后续其他入口切换会话不改变本次请求归属。
-        # 按内存、磁盘、新建的顺序取得会话，/new 的标识到这里才创建对象。
-        if session is None:
-            session = self.session_manager.get_or_create(inbound_message.session_id)
-        if not await self._acquire_session(inbound_message, session, requester_id):
-            # 获取会话锁失败
+        # 满载时直接拒绝新请求，检查与获取并发名额之间不能插入 await(否则会出现9个已满，突然来10个全进入了)
+        if self.max_concurrent_requests.locked():
+            logger.warning("请求并发已达上限：request=%s session=%s", inbound_message.request_id, inbound_message.session_id)
+            await self.session_manager.message_dispatcher.send(
+                inbound_message, TextEvent(type=OutboundType.STATUS, text="当前请求太多，请稍后再试。")
+            )
             return
-        try:
-            if not inbound_message.session_id:
-                inbound_message.session_id = session.id
-                # 首次创建只回传 ID，入口保存标识，不刷新界面或回显用户消息。
-                await self.session_manager.message_dispatcher.send(inbound_message, OutboundEvent(type=OutboundType.SESSION_CREATED))
-            async with self.max_concurrent_requests:
+        async with self.max_concurrent_requests:
+            # 接受时固定目标会话，后续其他入口切换会话不改变本次请求归属。
+            # 按内存、磁盘、新建的顺序取得会话，/new 的标识到这里才创建对象。
+            if session is None:
+                session = self.session_manager.get_or_create(inbound_message.session_id)
+            if not await self._acquire_session(inbound_message, session, requester_id):
+                # 获取会话锁失败
+                return
+            try:
+                if not inbound_message.session_id:
+                    inbound_message.session_id = session.id
+                    # 首次创建只回传 ID，入口保存标识，不刷新界面或回显用户消息。
+                    await self.session_manager.message_dispatcher.send(inbound_message, OutboundEvent(type=OutboundType.SESSION_CREATED))
                 self.session_manager.bind(inbound_message.channel_id, session.id)
                 self.hook_manager.trigger("PreUserPromptSubmit", Path.cwd().resolve())
                 tokens_before_turn = session.token_usage.total_reported_tokens
@@ -211,8 +218,8 @@ class MessageProcessor:
                 usage_text = self.compactor.format_usage_summary(
                     session, tokens_before_turn, tools=self.tool_manager.get_schemas()
                 )
-        finally:
-            self.session_manager.release_session_lock(session)
+            finally:
+                self.session_manager.release_session_lock(session)
         await self.session_manager.message_dispatcher.send(inbound_message, TextEvent(type=OutboundType.USAGE_SUMMARY, text=usage_text))
 
     async def process_message(self, inbound_message: InboundMessage) -> None:
