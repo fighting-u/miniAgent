@@ -51,7 +51,9 @@ class TurnRunner:
         # 开启配置才进行长期记忆检索
         relevant_memories = ""
         if self.config.long_term_memory_enabled:
+            # TODO(中断 03)：召回前检查，已中断就跳过检索，确保原始用户输入仍记录一次。
             relevant_memories = await load_memories(self.client, [*memory_messages(session), user_message], self.config)
+            # TODO(中断 04)：召回返回后检查，已中断就丢弃召回结果，只记录原始用户输入。
         self.session_manager.append_turn_input(session, user_message, relevant_memories)
 
     # 核心
@@ -79,19 +81,25 @@ class TurnRunner:
             # 固定本轮使用的模型名称，也用于持久化元信息；优先采用当前会话绑定的 model_info。
             model_name = session.model_info.name if session.model_info is not None else self.config.model
             while True:
+                # TODO(中断 05)：每次主模型请求前检查，已中断就结束本轮。
                 # 发送当前对话，请求模型继续推理或调用工具。
                 response = await self.client.responses.create(
                     model=model_name, instructions=SYSTEM_PROMPT, input=messages, tools=available_tools, parallel_tool_calls=True
                 )
                 log_llm_usage("主对话", response)
+
+                # TODO(中断 06)：接受主模型输出前检查，已中断就跳过这批输出。
+                # todo: 发送事件和记录历史应该效仿codex分开
+                messages.extend(response.output)
                 # 按响应原始顺序落盘并分发推理、工具调用和回答，然后才执行工具。
                 await self.session_manager.persist_and_dispatch_items(
                     inbound_message, session, response.output, model_name=model_name
                 )
-                messages.extend(response.output)
+                
                 # 在全部输出追加后、工具结果追加前记录主响应实际用量，建立窗口估算基准。
                 self.session_manager.record_usage(session, "main", response.usage)
 
+                # TODO(中断 07)：分发返回并记录用量后检查，保留已记录的响应，跳过工具批次和 Stop Hook。
                 # 从模型本轮输出中筛选所有函数工具调用；托管工具已由模型服务端执行。
                 tool_calls = [item for item in response.output if item.type == "function_call"]
 

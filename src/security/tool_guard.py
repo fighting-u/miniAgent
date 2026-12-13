@@ -95,6 +95,7 @@ async def request_tool_approval(
 ) -> str | None:
     """在同一会话内排队等待用户审批，返回 None 表示通过，返回字符串作为工具结果。"""
     async with session.approval_lock:
+        # TODO(中断 08)：取得审批锁后检查，已中断就跳过本次审批和工具执行。
         pending_approval = asyncio.get_running_loop().create_future()
         session.pending_approval = pending_approval
         try:

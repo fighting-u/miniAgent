@@ -114,6 +114,7 @@ class ToolManager:
         lock = session.tool_lock.reader_lock if tool.supports_parallel else session.tool_lock.writer_lock
         async with lock:
             # 不管本地，mcp工具，统一执行入口
+            # TODO(中断 09)：取得工具锁后检查，已中断就记录该调用未执行。
             output = await tool.execute(arguments, context)
         self._hook_manager.trigger("PostToolUse", call, output)
         return output
@@ -137,11 +138,13 @@ class ToolManager:
                 result = to_openai_tool_output(call.call_id, output)
                 preview = output.log_output()
                 logger.info("工具 %s，call_id=%s：%s", call.name, call.call_id, preview)
+                
+                session.messages.append(result)
+                # todo: output_review应该事件内部自己做合适吧？
                 await self.session_manager.persist_and_dispatch_items(
                     inbound_message, session, [result],
                     is_error=output.is_error, output_preview=preview,
                 )
-                session.messages.append(result)
         except BaseException:
             # 批次中断时收回尚未完成的任务，再交给轮次恢复逻辑。
             for task in tasks:
@@ -150,6 +153,7 @@ class ToolManager:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
+        # TODO(中断 10)：本批工具结果全部记录后检查，已中断就跳过 PostToolBatch 及其续跑提醒。
         # 整批工具结果之后，以 developer 消息追加 Hook 返回的提醒。
         extra_input = self._hook_manager.trigger("PostToolBatch", context)
         if extra_input:

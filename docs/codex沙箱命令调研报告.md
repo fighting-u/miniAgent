@@ -129,3 +129,24 @@ codex sandbox `
     -C "D:/" `
     -- powershell.exe -NoProfile -Command "Get-ChildItem D:/Go"
 ```
+
+不兼容2
+
+```
+PS D:\projects\miniAgent> & $codex --% -c windows.sandbox=mxc sandbox -c "permissions.miniagent.filesystem={\":minimal\"=\"read\",\"D:/projects/miniAgent\"=\"write\"}" -P miniagent --include-managed-config -- powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $p=Join-Path (Get-Location) ('tests\delete-probe-'+[guid]::NewGuid()+'.txt'); Set-Content -LiteralPath $p -Value 'probe'; Write-Output ('Created: '+$p); Remove-Item -LiteralPath $p; Write-Output ('Exists after delete: '+(Test-Path -LiteralPath $p))"
+Created: D:\projects\miniAgent\tests\delete-probe-f20cd7bb-c8f8-4535-9f3a-8d063c5273b2.txt
+Remove-Item : 拒绝访问。
+所在位置 行:1 字符: 185
++ ... '; Write-Output ('Created: '+$p); Remove-Item -LiteralPath $p; Write- ...
++                                       ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (:) [Remove-Item], UnauthorizedAccessException
+    + FullyQualifiedErrorId : System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.RemoveItemCommand
+
+PS D:\projects\miniAgent> & $codex --% -c windows.sandbox=mxc sandbox -c "permissions.miniagent.filesystem={\":minimal\"=\"read\",\"D:/projects/miniAgent\"=\"write\"}" -P miniagent --include-managed-config -- powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $p=Join-Path (Get-Location) ('tests\delete-probe-'+[guid]::NewGuid()+'.txt'); Set-Content -LiteralPath $p -Value 'probe'; Write-Output ('Created: '+$p); [System.IO.File]::Delete($p); Write-Output ('Exists after delete: '+(Test-Path -LiteralPath $p))"
+Created: D:\projects\miniAgent\tests\delete-probe-b441f140-cfda-4ca0-9448-89b648005272.txt
+Exists after delete: False
+```
+
+基本可以确定是 PowerShell 的 `Remove-Item` 与 MXC 沙箱的兼容性问题，而不是 MXC 不允许删除文件。`Remove-Item` 并不是简单地调用 Windows 的删除文件 API。它通过 PowerShell 的 FileSystem Provider 执行，还涉及路径解析、文件属性检查、权限检查等操作。而 `[System.IO.File]::Delete()` 的执行路径更直接。
+
+用pwsh=powershell7就暴露根本原因了：Remove-Item: Access to the path 'D:\' is denied.

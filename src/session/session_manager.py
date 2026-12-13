@@ -152,12 +152,14 @@ class SessionManager:
     def append_turn_input(self, session: Session, user_message: dict[str, str], recalled_memories: str) -> None:
         """同轮落盘召回内容和用户输入；首次输入一并写入暂存在内存中的会话前缀。"""
         items = []
+        # todo: 这顺序正确吗？先用户再长期更符合逻辑吧？待调研codex
+        items.append(user_message)
         if recalled_memories:
             content = RECALLED_MEMORY_PROMPT.format(memories=recalled_memories)
             items.append({"type": "message", "role": "developer", "content": content})
-        items.append(user_message)
-        storage.persist_turn_input(session, items if session.persisted else [*session.messages, *items])
+        # todo: 召回应该发事件，以后完善
         session.messages.extend(items)
+        storage.persist_turn_input(session, items if session.persisted else [*session.messages, *items])
 
     async def persist_and_dispatch_items(
         self,
@@ -170,6 +172,7 @@ class SessionManager:
         output_preview: str | None = None,
     ) -> None:
         """由调用方取得会话占用，按原顺序批量落盘消息条目，再序列化并发送给来源通道。"""
+        # todo: 落盘也是协程异步比较好吧？
         storage.append_items(session, items, model_name=model_name, is_error=is_error, message_types=self.message_types)
         event_items = [{**item, "output": output_preview} if output_preview is not None else serializable(item) for item in items]
         await self.message_dispatcher.send(inbound_message, ItemsEvent(items=event_items))
