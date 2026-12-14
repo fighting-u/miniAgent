@@ -114,7 +114,7 @@ class ToolManager:
         async with lock:
             # 不管本地，mcp工具，统一执行入口
             # 09：等待读写锁期间可能已中断，通过检查后才算进入执行。
-            if session.active_turn.stop_requested:
+            if session.active_turn.stop_finished is not None:
                 return text_result("本次中断，工具未执行", is_error=True)
             
             started_call_ids.add(call.call_id)

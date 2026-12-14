@@ -9,13 +9,13 @@ from typing import Any
 from uuid6 import uuid7
 
 from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
-from src.channels.base import InboundMessage, ItemsEvent, MessageDispatcher
+from src.channels.base import InboundMessage, ItemsEvent, MessageDispatcher, SessionEntry
 from src.common.common import extract_total_tokens, to_openai_tool_output
 from src.config import PROJECT_ROOT, Config
 from src.memory.memory import memory_catalog
 from src.models.registry import get_model_info
 from src.session import storage
-from src.session.session import Session, SessionEntry
+from src.session.session import Session
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
 from src.tools.tool import text_result
 
@@ -151,30 +151,28 @@ class SessionManager:
         session.messages.extend(results)
         return results
 
-    def append_turn_input(self, session: Session, user_message: dict[str, str], recalled_memories: str) -> None:
-        """同轮落盘召回内容和用户输入；首次输入一并写入暂存在内存中的会话前缀。"""
-        items = []
+    def record_pending_inputs(self, session: Session, recalled_memories: str = "") -> None:
+        """按本轮接收顺序逐条构造用户消息，首次落盘时一并写入会话前缀。"""
+        pending = session.active_turn.pending_inputs
+        if not pending:
+            return
         # todo: 这顺序正确吗？先用户再长期更符合逻辑吧？待调研codex
-        items.append(user_message)
+        items = [{"type": "message", "role": "user", "content": request.input} for request in pending]
         if recalled_memories:
             content = RECALLED_MEMORY_PROMPT.format(memories=recalled_memories)
             items.append({"type": "message", "role": "developer", "content": content})
         # todo: 召回应该发事件，以后完善
-        storage.persist_turn_input(session, items if session.persisted else [*session.messages, *items])
+        storage.append_items(session, items if session.persisted else [*session.messages, *items])
         session.messages.extend(items)
-        session.active_turn.pending_initial_input = None
+        pending.clear()
 
     def record_interrupted_turn(self, session: Session) -> None:
         """原请求退出后补齐历史，最后记录一次供下一轮模型读取的中断说明。"""
-        turn = session.active_turn
-        if turn.pending_initial_input is not None:
-            user = {"type": "message", "role": "user", "content": turn.pending_initial_input}
-            self.append_turn_input(session, user, recalled_memories="")
-        else:
-            # 上轮遗留项已在接收时恢复，已启动批次在退出前配齐结果。
-            for call_id in list(session.pending_calls):
-                output = text_result("本次中断，工具未执行", is_error=True)
-                self.record_items(session, [to_openai_tool_output(call_id, output)], is_error=True)
+        # 上轮遗留项已在接收时恢复，已启动批次在退出前配齐结果。
+        for call_id in list(session.pending_calls):
+            output = text_result("本次中断，工具未执行", is_error=True)
+            self.record_items(session, [to_openai_tool_output(call_id, output)], is_error=True)
+        self.record_pending_inputs(session)
 
         self.record_items(session, [{
             "type": "message",
@@ -230,8 +228,9 @@ class SessionManager:
         session.token_usage.total_reported_tokens = new_total
 
     def reload(self, session: Session) -> None:
-        """执行出错后从已落盘记录重建同一会话的状态，保留来源占用信息；未落盘会话直接跳过。"""
+        """执行出错后恢复最后落盘的状态，保留来源占用信息，未落盘时撤销首轮编号。"""
         if not session.persisted:
+            session.turn_id = -1
             return
         loaded = storage.load(session.path, message_types=self.message_types)
         session.messages[:] = loaded.messages

@@ -1,10 +1,14 @@
 from asyncio import Future, Lock, Task
+from collections import deque
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from aiorwlock import RWLock
+from openai.types.responses import Response
 
+from src.channels.base import InboundMessage
 from src.models.registry import ModelInfo
 
 
@@ -13,13 +17,11 @@ def get_owner_id(channel_id: str, reply_target: str) -> str:
     return f"{channel_id}:{reply_target}"
 
 
-@dataclass
-class SessionEntry:
-    """会话列表中的一项，供入口展示和选择，不暴露存储路径。"""
+class TurnType(Enum):
+    """聊天包含自动压缩，手动压缩单独占用会话。"""
 
-    id: str  # 会话标识，即 JSONL 文件名。
-    updated_at: float  # 最近写入时间戳（文件修改时间）。
-    preview: str  # 首条用户输入的截断预览。
+    NORMAL = "normal"  # 普通聊天，允许同轮追加。
+    COMPACT = "compact"  # 手动压缩，只允许排队。
 
 
 @dataclass
@@ -39,9 +41,13 @@ class TurnInterrupted(Exception):
 class TurnContext:
     """本轮工作和中断处理方共享的临时状态。"""
 
-    task: Task[bool] | None  # 业务退出后清空，避免超时取消打断 DONE。
-    pending_initial_input: str | None  # 尚未记录的首条用户原文，手动压缩为 None。
-    stop_requested: bool = False  # 中断状态标记
+    turn_type: TurnType  # 聊天或手动压缩。
+    task: Task[None] | None = None  # 独立业务任务，不包含队列消费和 DONE。
+    llm_request_task: Task[Response] | None = None  # 仅主模型请求可被 steer 取消。
+    pending_inputs: deque[InboundMessage] = field(default_factory=deque)  # 本轮未记录的首条输入和 steer。
+     # 首次中断时创建，结果表示收尾是否成功；两层作用，1是标记是否中断，2是判断中断操作是否已经完成
+    stop_finished: Future[bool] | None = None 
+
 
 @dataclass
 class Session:
@@ -50,7 +56,7 @@ class Session:
     path: Path  # 本会话 JSONL 路径，文件名作为会话标识。
     messages: list[Any] = field(default_factory=list)  # 当前有效模型上下文。
     ordinal: int = 0  # 下一条持久化记录的序号。
-    turn_id: int = -1  # 当前用户轮次，首次实际输入时递增到 0。
+    turn_id: int = -1  # 普通聊天开始前递增，首次为 0，轮前自动压缩沿用本轮编号。
     # 新会话首次写入时独占创建文件，已有会话继续追加。
     persisted: bool = True  # 文件是否已创建；新建时显式设置为 False。
     # 尚未收到结果的工具调用；用于中断恢复，绝不自动重放工具。
@@ -64,6 +70,7 @@ class Session:
     summary_index: int | None = None  # 最近一次 compacted 末项摘要在有效历史中的位置；无压缩时为 None。
     model_info: ModelInfo | None = None  # 本会话当前使用的模型静态元信息，支持按会话切换模型。
     active_turn: TurnContext | None = None  # 中断补记完成前仍占用会话。
+    queued_inputs: deque[InboundMessage] = field(default_factory=deque)  # 等待独立开启轮次的原请求。
 
     @property
     def id(self) -> str:
@@ -73,5 +80,5 @@ class Session:
 
 def check_stop(session: Session) -> None:
     """在压缩、召回、模型和工具批次的检查点结束已中断的轮次。"""
-    if session.active_turn.stop_requested:
+    if session.active_turn.stop_finished is not None:
         raise TurnInterrupted

@@ -31,8 +31,13 @@ allowed_dirs:
 - .
 # - D:/projects
 
-# AgentRuntime 同时处理请求的最大数量。
+# 同时执行的会话上限，同一会话连续处理排队消息只占一个名额。
 max_concurrent_requests: 10
+
+# 会话执行期间收到新消息，queue 按顺序开启新轮次，steer 追加到当前轮次。
+message_append_mode: queue
+# 每个会话的排队上限，不含正在执行的消息和已接受的 steer。
+queue_size: 5
 # 会话执行结束后，原来源继续占用的秒数；0 表示结束后立即允许其他来源接管。
 session_owner_ttl: 60
 

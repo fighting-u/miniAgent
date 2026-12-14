@@ -8,7 +8,7 @@ from typing import Any
 from websockets.asyncio.client import connect
 
 from src.channels.base import (
-    Channel, InboundMessage, InboundType, ItemsEvent, OutboundEvent, OutboundType, SessionEvent, SessionListEvent,
+    Channel, InboundMessage, InboundType, ItemsEvent, OutboundEvent, OutboundType, QueueReturnedEvent, SessionEvent, SessionListEvent,
     Submit, TextEvent,
 )
 
@@ -255,6 +255,8 @@ class QQChannel(Channel):
                 self.session_id = event.session_id
             case ItemsEvent():
                 for item in event.items:
+                    # todo: 中间内容也发送，但是和最后回答累积为一起发送？感觉不合理
+                    # openclaw是中间message作为单独消息也发送，可以单独作为1个事件
                     if item.get("role") == "assistant" and item.get("type") == "message":
                         for part in item.get("content", []):
                             text = part.get("text") if part.get("type") == "output_text" else part.get("refusal")
@@ -283,6 +285,10 @@ class QQChannel(Channel):
                 if lines:
                     lines.append("回复 /resume 编号 恢复会话，例如：/resume 1")
                 await self._send_text(reply, "\n".join(lines) or "暂无历史会话。")
+            case QueueReturnedEvent():
+                lines = ["已中断当前任务。", "以下排队消息已清空，如需继续请重新发送："]
+                lines.extend(f"{index}. {message}" for index, message in enumerate(event.messages, 1))
+                await self._send_text(reply, "\n".join(lines))
             case TextEvent(type=OutboundType.STATUS | OutboundType.ERROR | OutboundType.REQUEST_APPROVAL):
                 await self._send_text(reply, event.text)
             case TextEvent(type=OutboundType.USAGE_SUMMARY):

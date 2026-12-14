@@ -64,6 +64,9 @@ class TerminalClient:
                 }))
             elif kind == OutboundType.USAGE_SUMMARY:
                 print(event["text"])
+            elif kind == OutboundType.QUEUE_RETURNED:
+                # TODO：支持并发输入后清空排队区，将 "\n".join(event["messages"]) 放回输入框，等待用户提交。
+                print("已中断当前任务。")
             elif kind == OutboundType.DONE:
                 return events
 

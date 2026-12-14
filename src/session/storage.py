@@ -353,18 +353,6 @@ def append_compacted(
     _write_records(session, [record])
 
 
-def persist_turn_input(session: Session, items: list[dict[str, str]]) -> None:
-    """开启新轮次，将前置说明与真实用户输入作为同一批消息持久化。"""
-    if session.pending_calls:
-        raise ValueError("写入新用户输入前，请先处理上次中断的工具调用")
-    session.turn_id += 1
-    try:
-        append_items(session, items)
-    except Exception:
-        session.turn_id -= 1
-        raise
-
-
 def recover_pending_tools(session: Session) -> list[dict[str, Any]]:
     """为中断且未落盘结果的调用补充未确认说明并一次批量落盘，不重新执行任何工具。"""
     results = [

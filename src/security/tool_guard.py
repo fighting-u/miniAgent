@@ -96,7 +96,7 @@ async def request_tool_approval(
     """在同一会话内排队等待用户审批，返回 None 表示通过，返回字符串作为工具结果。"""
     async with session.approval_lock:
         # 08：等待审批锁期间可能已收到中断，不再创建审批或发送提示。
-        if session.active_turn.stop_requested:
+        if session.active_turn.stop_finished is not None:
             return "本次中断，工具未执行"
         pending_approval = asyncio.get_running_loop().create_future()
         session.pending_approval = pending_approval

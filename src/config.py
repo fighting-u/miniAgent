@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass, field, fields
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,10 @@ class Config:
     api_key_env: str = "DASHSCOPE_API_KEY"  # 从环境读取模型密钥的变量名。
     api_key: str = field(default="", repr=False)  # 已解析的模型密钥，不出现在配置对象的打印结果中。
     allowed_dirs: tuple[Path, ...] = ()  # 本轮当前目录之外，权限规则允许访问的目录。
-    max_concurrent_requests: int = 10  # 同时处理请求的最大数量。
+    max_concurrent_requests: int = 10  # 同时执行的会话数，连续消费队列只占一个名额。
+    # 忙碌会话的普通输入默认排队，创建配置实例时再读取下方定义的枚举。
+    message_append_mode: "MessageAppendMode" = field(default_factory=lambda: MessageAppendMode.QUEUE)
+    queue_size: int = 5  # 每个会话最多等待的消息数。
     session_owner_ttl: int = 60  # 当前轮执行结束后，原来源继续占用的秒数。
     powershell_timeout: int = 120  # PowerShell 工具的单次执行秒数。
     channels: list[dict[str, Any]] = field(default_factory=list, repr=False)  # 通道实例配置，解析后可能包含密钥。
@@ -50,6 +54,12 @@ class Config:
         config.allowed_dirs = tuple((path.parent / Path(value).expanduser()).resolve() for value in config.allowed_dirs)
         if type(config.max_concurrent_requests) is not int or config.max_concurrent_requests <= 0:
             raise ValueError("max_concurrent_requests 必须为正整数")
+        try:
+            config.message_append_mode = MessageAppendMode(config.message_append_mode)
+        except ValueError as error:
+            raise ValueError("message_append_mode 必须为 queue 或 steer") from error
+        if type(config.queue_size) is not int or config.queue_size <= 0:
+            raise ValueError("queue_size 必须为正整数")
         if type(config.session_owner_ttl) is not int or config.session_owner_ttl < 0:
             raise ValueError("session_owner_ttl 必须为非负整数")
         if type(config.powershell_timeout) is not int or config.powershell_timeout <= 0:
@@ -99,3 +109,10 @@ class Config:
                 host = "127.0.0.1" if host == "0.0.0.0" else host
                 return f"ws://{host}:{options['port']}"
         raise ValueError("配置文件中没有启用的终端通道")
+
+
+class MessageAppendMode(str, Enum):
+    """会话忙碌时用户消息的追加方式。"""
+
+    QUEUE = "queue"  # 排队等待下一轮。
+    STEER = "steer"  # 追加到当前轮次。

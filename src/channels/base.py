@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable
 
-from src.session.session import SessionEntry
-
 
 # 通道注册和输出分发使用的诊断日志。
 logger = logging.getLogger(__name__)
@@ -31,6 +29,7 @@ class InboundMessage:
     type: InboundType  # 请求目的；历史和列表查询不使用 input。
 
 
+# todo: 后期优化
 class OutboundType(str, Enum):
     """通道输出事件类型，与 InboundType 对应。"""
 
@@ -40,6 +39,7 @@ class OutboundType(str, Enum):
     SESSION_CREATED = "session_created"  # 首次聊天创建会话，只回传 ID。
     ITEMS = "items"  # 供渠道展示的模型输出、工具结果等消息项。
     STATUS = "status"  # 状态提示。
+    QUEUE_RETURNED = "queue_returned"  # 中断时退回尚未执行的消息。
     ERROR = "error"  # 错误提示。
     REQUEST_APPROVAL = "request_approval"  # 工具审批请求。
     USAGE_SUMMARY = "usage_summary"  # 本轮用量摘要。
@@ -78,6 +78,23 @@ class SessionEvent(OutboundEvent):
     items: list[dict[str, Any]]  # 历史消息项。
     model: str  # 当前模型名，终端首次创建 UI 使用。
     workdir: str  # 常驻端工作目录，终端首次创建 UI 使用。
+
+
+@dataclass(kw_only=True)
+class QueueReturnedEvent(OutboundEvent):
+    """按原排队顺序退回完整消息，由渠道决定如何展示。"""
+
+    type: OutboundType = OutboundType.QUEUE_RETURNED
+    messages: list[str]  # 仅在有排队消息需要退回时发送。
+
+
+@dataclass
+class SessionEntry:
+    """会话列表中的一项，供入口展示和选择，不暴露存储路径。"""
+
+    id: str  # 会话标识，即 JSONL 文件名。
+    updated_at: float  # 最近写入时间戳（文件修改时间）。
+    preview: str  # 首条用户输入的截断预览。
 
 
 @dataclass(kw_only=True)
