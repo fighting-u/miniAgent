@@ -290,6 +290,8 @@ class MessageProcessor:
                 if created:
                     # 首次创建只回传 ID，入口保存标识，不刷新界面或回显用户消息。
                     await self.session_manager.message_dispatcher.send(inbound_message, OutboundEvent(type=OutboundType.SESSION_CREATED))
+                
+                # todo: 感觉queue消息可以这里while处理
                 self.hook_manager.trigger("PreUserPromptSubmit", Path.cwd().resolve())
                 tokens_before_turn = session.token_usage.total_reported_tokens
                 await self.turn_runner.run_turn(inbound_message)

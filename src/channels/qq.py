@@ -100,7 +100,7 @@ class QQChannel(Channel):
         logger.info("QQ REST 鉴权成功：channel=%s app_id=%s", self.channel_id, app_id)
 
     async def start(self) -> bool:
-        """等待真实网关 READY；连接失败记录日志并返回 False，不中断其他通道启动。"""
+        """等待真实网关 ready；连接失败记录日志并返回 False，不中断其他通道启动。"""
         self.ready.clear()
         self.heartbeat_ack.clear()
         self.task = asyncio.create_task(self._run(), name=f"qq-gateway-{self.channel_id}")
@@ -112,7 +112,7 @@ class QQChannel(Channel):
                 await self.task
                 raise RuntimeError("QQ 网关在就绪前退出")
             if waiter not in done:
-                raise TimeoutError("等待 QQ 网关 READY 超时")
+                raise TimeoutError("等待 QQ 网关 ready 超时")
         except asyncio.CancelledError:
             await self.stop()
             raise
@@ -191,7 +191,7 @@ class QQChannel(Channel):
                             heartbeat = asyncio.create_task(self._heartbeat(socket, interval, sequence))
                         self.connected = True
                         self.ready.set()
-                        logger.info("QQ 网关 READY，连接成功：channel=%s", self.channel_id)
+                        logger.info("QQ 网关 ready，连接成功：channel=%s", self.channel_id)
                     elif opcode == 0 and payload.get("t") == "C2C_MESSAGE_CREATE":
                         await self._receive(payload["d"])
             finally:

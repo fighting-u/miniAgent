@@ -41,8 +41,7 @@ class TurnContext:
 
     task: Task[bool] | None  # 业务退出后清空，避免超时取消打断 DONE。
     pending_initial_input: str | None  # 尚未记录的首条用户原文，手动压缩为 None。
-    stop_requested: bool = False  # 首次中断置位，由中断处理方接手会话释放。
-
+    stop_requested: bool = False  # 中断状态标记
 
 @dataclass
 class Session:
