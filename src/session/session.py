@@ -42,7 +42,8 @@ class TurnContext:
     """本轮工作和中断处理方共享的临时状态。"""
 
     turn_type: TurnType  # 聊天或手动压缩。
-    task: Task[None] | None = None  # 独立业务任务，不包含队列消费和 DONE。
+    # NORMAL时记录run_turn()， compact时记录compact()
+    task: Task[None] | None = None  
     llm_request_task: Task[Response] | None = None  # 仅主模型请求可被 steer 取消。
     pending_inputs: deque[InboundMessage] = field(default_factory=deque)  # 本轮未记录的首条输入和 steer。
      # 首次中断时创建，结果表示收尾是否成功；两层作用，1是标记是否中断，2是判断中断操作是否已经完成
