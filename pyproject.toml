@@ -7,6 +7,8 @@ requires-python = ">=3.10"
 dependencies = [
     # 为同一会话内的工具执行提供异步读写锁。
     "aiorwlock>=1.4.0,<2",
+    # 调度定时任务，通过 SQLAlchemy 将任务持久化到 SQLite。
+    "apscheduler[sqlalchemy]>=3.11.3,<4",
     "httpx[socks]>=0.27.0",
     # MCP 客户端 SDK；使用兼容项目 Python 3.10 要求的 1.x 接口。
     "mcp>=1.26.0,<2",
