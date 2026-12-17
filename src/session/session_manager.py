@@ -8,7 +8,7 @@ from typing import Any
 
 from uuid6 import uuid7
 
-from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SCHEDULED_INPUT_PREFIX, SESSION_PROMPT
+from src.prompt.developer import AUTOMATIC_INPUT_PREFIX, MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
 from src.channels.base import InboundMessage, InputSource, ItemsEvent, MessageDispatcher, OutboundEvent, ReplyTarget, SessionEntry
 from src.common.common import extract_total_tokens, to_openai_tool_output
 from src.config import PROJECT_ROOT, Config
@@ -30,8 +30,8 @@ def serializable(item: Any) -> Any:
 
 def build_input_message(message: InboundMessage) -> dict[str, str]:
     """按每条输入的来源决定角色，正常落盘、记忆召回和中断补记共用。"""
-    if message.source == InputSource.SCHEDULED:
-        return {"type": "message", "role": "developer", "content": SCHEDULED_INPUT_PREFIX + message.input}
+    if message.source == InputSource.AUTOMATIC:
+        return {"type": "message", "role": "developer", "content": AUTOMATIC_INPUT_PREFIX + message.input}
     return {"type": "message", "role": "user", "content": message.input}
 
 
@@ -112,7 +112,7 @@ class SessionManager:
         channel = self.message_dispatcher.channels.get(target.channel_id)
         return channel is not None and channel.is_available(target.reply_target)
 
-    def scheduled_target(self, session: Session, origin: ReplyTarget) -> ReplyTarget | None:
+    def automatic_target(self, session: Session, origin: ReplyTarget) -> ReplyTarget | None:
         """空闲时优先沿用有效占有者，其次为仍绑定本会话的创建入口。"""
         if session.expires_at > monotonic() and self.can_interact(session.owner, session.id):
             return session.owner
@@ -296,7 +296,7 @@ class SessionManager:
     async def send_turn_event(
         self, session: Session, request: InboundMessage, event: OutboundEvent,
     ) -> ReplyTarget | None:
-        """普通轮回复原请求，定时轮只推送给实时交互者，返回实际接手事件的入口。"""
+        """普通轮回复原请求，主动任务只推送给实时交互者，返回实际接手事件的入口。"""
         if request.source == InputSource.USER:
             return request.origin if await self.message_dispatcher.send(request, event) else None
         target = session.owner

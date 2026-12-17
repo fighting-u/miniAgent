@@ -120,11 +120,11 @@ class MessageProcessor:
     async def _send_notice(self, request: InboundMessage, event: TextEvent) -> None:
         """
         拒收、执行错误和队列清理提示直接通知提交入口。
-        定时任务额外说明下
+        主动任务额外标明来源和执行会话。
         """
-        if request.source == InputSource.SCHEDULED:
+        if request.source == InputSource.AUTOMATIC:
             event.session_id = request.session_id
-            prefix = f"[定时任务 · 会话 {request.session_id}]" if request.session_id else "[定时任务]"
+            prefix = f"[主动任务 · 会话 {request.session_id}]" if request.session_id else "[主动任务]"
             event.text = f"{prefix} {event.text}"
             await self.session_manager.message_dispatcher.push(request.origin, event)
         else:
@@ -137,8 +137,8 @@ class MessageProcessor:
 
     async def _send_queue_status(self, request: InboundMessage, session: Session, notice: str = "") -> None:
         """按最新位置编号展示等待列表，编号仅对当前队列有效。"""
-        if request.source == InputSource.SCHEDULED:
-            notice = f"[定时任务] 已触发，排在第 {len(session.queued_inputs)} 位。"
+        if request.source == InputSource.AUTOMATIC:
+            notice = f"[主动任务] 已触发，排在第 {len(session.queued_inputs)} 位。"
         lines = [notice] if notice else []
         if session.queued_inputs:
             lines.append("消息排队等候中：")
@@ -191,7 +191,7 @@ class MessageProcessor:
             await self._send_done(message)
             await self._send_queue_status(request, session, f"已将第 {number} 条排队消息插入当前轮次。")
             return
-        prefix = "[定时任务] 已触发，" if message.source == InputSource.SCHEDULED else ""
+        prefix = "[主动任务] 已触发，" if message.source == InputSource.AUTOMATIC else ""
         await self.session_manager.send_turn_event(
             session, request, TextEvent(type=OutboundType.STATUS, text=prefix + "已追加到当前轮次。")
         )
@@ -282,7 +282,7 @@ class MessageProcessor:
     async def _notify_answer(self, target: ReplyTarget, session_id: str, answer: str) -> None:
         """额外通知只包含最终正文，不切换收件入口的会话。"""
         await self.session_manager.message_dispatcher.push(
-            target, TextEvent(type=OutboundType.STATUS, session_id=session_id, text=f"[定时任务 · 会话 {session_id}] {answer}")
+            target, TextEvent(type=OutboundType.STATUS, session_id=session_id, text=f"[主动任务 · 会话 {session_id}] {answer}")
         )
 
     async def _finish_turn(self, session: Session, request: InboundMessage, tokens_before: int) -> bool:
@@ -422,6 +422,8 @@ class MessageProcessor:
             raise ValueError("该会话仍有等待或执行中的请求，请稍后删除。")
         if self.tool_manager.schedule_manager.list_jobs(session_id):
             raise ValueError("该会话仍有定时任务，请先在该会话中取消所有定时任务，再删除会话。")
+        if self.tool_manager.event_manager.list_subscriptions(session_id):
+            raise ValueError("该会话仍有事件订阅，请先在该会话中取消所有事件订阅，再删除会话。")
         self.session_manager.delete(session_id)
         if session_id == inbound_message.session_id:
             await self._select_session(inbound_message, "", "当前会话已删除，已开启新会话")
@@ -501,9 +503,9 @@ class MessageProcessor:
 
     async def _accept_busy_input(self, message: InboundMessage, session: Session) -> bool:
         """忙碌会话沿用已有消费者。只有成功登记的普通输入可以接管后台交互。"""
-        scheduled = message.source == InputSource.SCHEDULED
+        automatic = message.source == InputSource.AUTOMATIC
         turn = session.active_turn
-        if not scheduled:
+        if not automatic:
             # 检验会话是否已被占用
             if session.owner is not None and session.owner != message.origin:
                 logger.warning("拒绝跨来源追加：session=%s requester=%s", session.id, message.origin)
@@ -523,20 +525,20 @@ class MessageProcessor:
         steer = self.config.message_append_mode == MessageAppendMode.STEER
         if steer:
             reason = self._steer_block_reason(turn)
-            if reason and not scheduled:
+            if reason and not automatic:
                 await self._send_notice(message, TextEvent(type=OutboundType.STATUS, text=reason))
                 return False
-            steer = reason is None  # 定时任务在压缩、中断或收尾期间退回排队。
+            steer = reason is None  # 主动任务在压缩、中断或收尾期间退回排队。
         if not steer and len(session.queued_inputs) >= self.config.queue_size:
             notice = "队列已满，本条消息未入队。"
-            if scheduled:
+            if automatic:
                 await self._send_notice(message, TextEvent(type=OutboundType.STATUS, text=notice))
             else:
                 await self._send_queue_status(message, session, notice)
             return False
 
         # 接管到实际登记输入之间不让出控制权。
-        if not scheduled and session.owner is None:
+        if not automatic and session.owner is None:
             session.owner = message.origin
         if steer:
             await self._steer(message, session)
@@ -548,14 +550,14 @@ class MessageProcessor:
 
     async def _chat(self, inbound_message: InboundMessage) -> bool:
         """处理审批、同轮追加和排队。返回 True 表示原请求的 DONE 已交由队列负责。"""
-        scheduled = inbound_message.source == InputSource.SCHEDULED
+        automatic = inbound_message.source == InputSource.AUTOMATIC
         session = self.session_manager.sessions.get(inbound_message.session_id)
         # 回复审批 和 追加消息，不占用并发名额，所以先单独判断
         if session is not None and session.active_turn is not None:
             return await self._accept_busy_input(inbound_message, session)
 
         # 满载时直接拒绝普通新请求，检查与获取并发名额之间不能插入 await(否则会出现9个已满，突然来10个全进入了)
-        if not scheduled and self.max_concurrent_requests.locked():
+        if not automatic and self.max_concurrent_requests.locked():
             logger.warning("请求并发已达上限：request=%s session=%s", inbound_message.request_id, inbound_message.session_id)
             await self.session_manager.message_dispatcher.send(
                 inbound_message, TextEvent(type=OutboundType.STATUS, text="当前请求太多，请稍后再试。")
@@ -567,22 +569,22 @@ class MessageProcessor:
                 await self._send_notice(inbound_message, TextEvent(type=OutboundType.STATUS, text="服务正在关闭。"))
                 return False
             # 接受时固定目标会话，后续其他入口切换会话不改变本次请求归属。
-            if scheduled and inbound_message.session_id:
+            if automatic and inbound_message.session_id:
                 session = self.session_manager.get(inbound_message.session_id)
                 if session is None:
-                    raise ValueError("定时任务的目标会话已删除。")
+                    raise ValueError("主动任务的目标会话已删除。")
             else:
                 # 按内存、磁盘、新建的顺序取得会话，/new 的标识到这里才创建对象。
                 session = self.session_manager.get_or_create(inbound_message.session_id)
             if session.active_turn is not None:
                 return await self._accept_busy_input(inbound_message, session)
             target = inbound_message.origin
-            if scheduled:
-                target = self.session_manager.scheduled_target(session, target)
+            if automatic:
+                target = self.session_manager.automatic_target(session, target)
             if not await self._acquire_session(inbound_message, session, target):
                 return False
             try:
-                if not scheduled:
+                if not automatic:
                     self.session_manager.bind(inbound_message.origin, session.id)
                 # 原先计划在这里用 while 处理 queue，统一交给消费循环，手动压缩后也能复用。
                 session.queued_inputs.append(inbound_message)
@@ -631,7 +633,7 @@ class MessageProcessor:
                     await self._list_sessions(inbound_message)
                 case InboundType.CHAT if inbound_message.input:
                     if inbound_message.source == InputSource.USER:
-                        # 命令和普通聊天共用入口选择，定时 new 的空 ID 不参与绑定查询。
+                        # 命令和普通聊天共用入口选择，主动任务 new 的空 ID 不参与绑定查询。
                         if inbound_message.channel_id not in self.session_manager.terminal_ids:
                             inbound_message.session_id = self.session_manager.bindings.get(inbound_message.origin, "")
                         done_managed = await self._try_command(inbound_message)

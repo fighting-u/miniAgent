@@ -43,12 +43,12 @@ class TurnContext:
     pending_inputs: deque[InboundMessage] = field(default_factory=deque)  # 本轮未记录的首条输入和 steer。
     # 首次中断时创建，结果表示收尾是否成功；两层作用，1是标记是否中断，2是判断中断操作是否已经完成
     stop_finished: Future[bool] | None = None
-    notify_targets: set[ReplyTarget] = field(default_factory=set)  # 本轮定时任务的额外通知入口。
+    notify_targets: set[ReplyTarget] = field(default_factory=set)  # 本轮主动任务的额外通知入口。
 
     def accept_input(self, message: InboundMessage) -> None:
         """首条输入和成功并入本轮的追加输入统一登记，排队期间不登记。"""
         self.pending_inputs.append(message)
-        if message.source == InputSource.SCHEDULED:
+        if message.source == InputSource.AUTOMATIC:
             self.notify_targets.add(message.origin)
 
 

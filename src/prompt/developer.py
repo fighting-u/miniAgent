@@ -34,14 +34,22 @@ UPDATE_PLAN_REMINDER = (
 )
 
 
-# 只标记定时触发的指令，区分记忆、环境说明和 Hook 消息。
-SCHEDULED_INPUT_PREFIX = "[定时任务] "
+# 只标记主动触发的指令，区分记忆、环境说明和 Hook 消息。
+AUTOMATIC_INPUT_PREFIX = "[主动任务] "
+
+# 旧会话中的定时指令保留原前缀，读取历史时仍需识别。
+_LEGACY_SCHEDULED_PREFIX = "[定时任务] "
 
 
-def scheduled_input_text(message: object) -> str | None:
-    """取出定时指令正文，其他消息返回 None。"""
-    if isinstance(message, dict) and message.get("role") == "developer":
-        content = message.get("content")
-        if isinstance(content, str) and content.startswith(SCHEDULED_INPUT_PREFIX):
-            return content[len(SCHEDULED_INPUT_PREFIX):]
+def automatic_input_text(message: object) -> str | None:
+    """取出主动指令正文，兼容历史定时指令，其他消息返回 None。"""
+    if not isinstance(message, dict) or message.get("role") != "developer":
+        return None
+    content = message.get("content")
+    if not isinstance(content, str):
+        return None
+
+    for prefix in (AUTOMATIC_INPUT_PREFIX, _LEGACY_SCHEDULED_PREFIX):
+        if content.startswith(prefix):
+            return content[len(prefix):]
     return None

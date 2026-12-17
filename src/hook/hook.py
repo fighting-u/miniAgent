@@ -5,7 +5,7 @@ from typing import Any, Callable
 from src.common.common import truncate_middle_to_budget
 from src.compact.estimator import estimate_text
 from src.config import Config, PROJECT_ROOT
-from src.prompt.developer import scheduled_input_text
+from src.prompt.developer import automatic_input_text
 from src.tools.tool import TextContent, ToolContext, ToolResult
 
 # 当前模块使用的日志记录器。
@@ -92,12 +92,12 @@ def plan_reminder_hook(context: ToolContext) -> str | None:
 
 
 def summary_hook(messages: list[Any]) -> None:
-    """从最近的普通或定时输入开始统计，避免纯定时轮次计入上一轮的工具结果。"""
+    """从最近的普通或主动输入开始统计，避免纯主动任务轮次计入上一轮的工具结果。"""
     tool_count = 0
     for message in reversed(messages):
         if not isinstance(message, dict):
             continue
-        if message.get("role") == "user" or scheduled_input_text(message) is not None:
+        if message.get("role") == "user" or automatic_input_text(message) is not None:
             break
         if message.get("type") == "function_call_output":
             tool_count += 1

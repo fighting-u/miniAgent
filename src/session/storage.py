@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from src.common.common import to_openai_tool_output
-from src.prompt.developer import scheduled_input_text
+from src.prompt.developer import automatic_input_text
 from src.prompt.compact import SUMMARY_PREFIXES
 from src.session.session import Session, SessionTokenUsage
 from src.tools.tool import text_result
@@ -51,7 +51,7 @@ def create(root: Path, session_id: str = "") -> Session:
 
 
 def list_sessions(root: Path) -> list[dict[str, Any]]:
-    """按最近写入时间列出会话，仅读取首条用户问题作为列表预览。"""
+    """按最近写入时间列出会话，仅读取首条用户问题或主动指令作为列表预览。"""
     sessions = []
     for path in root.glob("*/*/*/*.jsonl"):
         try:
@@ -63,9 +63,9 @@ def list_sessions(root: Path) -> list[dict[str, Any]]:
                     if record.get("type") != "messages":
                         continue
                     payload = record.get("payload")
-                    scheduled = scheduled_input_text(payload)
-                    if isinstance(payload, dict) and (payload.get("role") == "user" or scheduled is not None):
-                        content = scheduled if scheduled is not None else payload.get("content", "")
+                    automatic = automatic_input_text(payload)
+                    if isinstance(payload, dict) and (payload.get("role") == "user" or automatic is not None):
+                        content = automatic if automatic is not None else payload.get("content", "")
                         if isinstance(content, list):
                             content = " ".join(block.get("text", "") for block in content
                                                if isinstance(block, dict))

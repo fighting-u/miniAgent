@@ -15,6 +15,7 @@ from functools import partial
 from src.config import Config, PROJECT_ROOT
 from src.prompt.developer import CREATE_PLAN_REMINDER, UPDATE_PLAN_REMINDER
 from src.memory.memory import load_memory
+from src.tools.price_tools import run_price_alert, run_search_security
 from src.tools.schedule_tools import run_schedule_task
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
 from src.tools.tool import ImageContent, TextContent, ToolContext, ToolResult, text_result
@@ -569,6 +570,49 @@ def register_local_tools(registry: "ToolManager", config: Config) -> None:
         description="获取系统本地当前时间，以带时区偏移的 ISO 8601 格式返回，精确到秒，例如 2026-11-11T15:30:45+08:00。",
         parameters={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         strict=True,
+    )
+
+    registry.register_local_tool(
+        name="search_security",
+        func=run_search_security,
+        supports_parallel=True,
+        description=(
+            "按名称或代码搜索沪深北股票、场内 ETF、指数、港美股和黄金，返回候选名称、市场和行情代码。"
+            "创建价格订阅前先确认标的，区分指数与同名 ETF。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {"keyword": {"type": "string", "description": "证券名称或代码，例如茅台、科创50、SPY、国内黄金、伦敦金。"}},
+            "required": ["keyword"],
+            "additionalProperties": False,
+        },
+        strict=True,
+    )
+
+    registry.register_local_tool(
+        name="price_alert",
+        func=partial(run_price_alert, manager=registry.event_manager),
+        description=(
+            "管理当前会话的一次性价格订阅。常规交易时段轮询，首条满足条件的有效报价就触发，向 Agent 提交一次委托。"
+            "创建需 symbol、operator、threshold 和 instruction。修改只传需要变更的字段，修改和取消必须提供订阅 ID。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "list", "update", "cancel"]},
+                "subscription_id": {"type": "string", "description": "当前会话创建的订阅 ID。"},
+                "symbol": {"type": "string", "description": "search_security 返回的完整行情代码，如 sh600519、sh000688、gb_aapl。"},
+                "operator": {"type": "string", "enum": ["lt", "gt"], "description": "lt 严格低于，gt 严格高于。"},
+                "threshold": {"type": "string", "description": "原报价单位的正数，如 1400 或 3.125。国内黄金为元/克，伦敦金为美元/盎司。"},
+                "instruction": {"type": "string", "description": "命中后执行的完整委托，保留用户要求的提醒和分析。条件、价格和时间自动附加。"},
+                "session_mode": {"type": "string", "enum": ["current", "new"],
+                                 "description": "仅创建时指定，默认在创建会话执行，new 使用新会话。"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        strict=False,
+        uses_context=True,
     )
 
     registry.register_local_tool(

@@ -9,6 +9,7 @@ from openai.types.responses import ResponseFunctionToolCall
 from src.channels.base import InboundMessage
 from src.common.common import to_openai_tool_output
 from src.config import Config
+from src.events.manager import EventManager
 from src.hook.hook import HookManager
 from src.security.tool_guard import audit_tool_request
 from src.session.session import Session, check_stop
@@ -26,9 +27,10 @@ class ToolManager:
     """管理本地和 MCP 工具的执行，汇总这两类工具和模型托管工具的声明。"""
 
     def __init__(self, config: Config, session_manager: SessionManager, hook_manager: HookManager,
-                 schedule_manager: ScheduleManager) -> None:
+                 schedule_manager: ScheduleManager, event_manager: EventManager) -> None:
         """创建各 turn 共用的工具注册表和 MCP 管理器。"""
         self.schedule_manager = schedule_manager  # 与 Runtime 共用调度器。
+        self.event_manager = event_manager  # 工具和后台监听器管理同一批订阅。
         self._config = config
         self.session_manager = session_manager  # 保存工具结果，并通过会话的消息分发器发送审批请求。
         self._hook_manager = hook_manager  # 触发工具执行前后的 Hook。

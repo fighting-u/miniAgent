@@ -8,6 +8,7 @@ from src.channels.base import InboundMessage, MessageDispatcher
 from src.channels.manager import ChannelManager
 from src.compact.compactor import ContextCompactor
 from src.config import Config, PROJECT_ROOT
+from src.events.manager import EventManager
 from src.hook.hook import HookManager
 from src.message_process.message_processor import MessageProcessor
 from src.schedule.manager import ScheduleManager
@@ -35,7 +36,9 @@ class AgentRuntime:
         self.session_manager.root.mkdir(parents=True, exist_ok=True)
         db_path = self.session_manager.root / "schedules.sqlite3"
         self.schedule_manager = ScheduleManager(self.submit, f"sqlite:///{db_path.as_posix()}")
-        self.tool_manager = ToolManager(config, self.session_manager, self.hook_manager, self.schedule_manager)  # 共享工具管理器，start 时注册工具并建立 MCP 连接。
+        self.event_manager = EventManager(self.submit, db_path, config.price_poll_interval)
+        # 共享工具管理器，start 时注册工具并建立 MCP 连接。
+        self.tool_manager = ToolManager(config, self.session_manager, self.hook_manager, self.schedule_manager, self.event_manager)
         self.compactor = ContextCompactor(self.client, config, self.session_manager)  # 全局共享上下文压缩器。
         self.channels = ChannelManager(config, self.message_dispatcher, self.submit, self.session_manager)  # 共享配置和消息分发器，并传入提交回调。
         # 保留本进程创建的后台记忆任务，退出前显式等待并收集异常。
@@ -58,6 +61,7 @@ class AgentRuntime:
         await self.tool_manager.start()
         await self.channels.start()
         self.schedule_manager.start()  # 等所有渠道就绪后再处理定时任务。
+        self.event_manager.start()
         logger.info("AgentRuntime 已启动：model=%s cwd=%s", self.config.model, Path.cwd().resolve())
 
     def submit(self, inbound_message: InboundMessage) -> None:
@@ -72,6 +76,7 @@ class AgentRuntime:
         self.schedule_manager.stop()
 
         try:
+            await self.event_manager.stop()  # 先停止生成新请求，再处理已经提交的消息。
             try:
                 sessions = [session for session in self.session_manager.sessions.values() if session.active_turn is not None]
                 results = await asyncio.gather(

@@ -2,13 +2,14 @@ from typing import Literal
 
 from apscheduler.job import Job
 
-from src.schedule.manager import ScheduledInput, ScheduleManager, SessionMode, TriggerKind
+from src.schedule.manager import ScheduleManager, TriggerKind
 from src.tools.tool import ToolContext, ToolResult, text_result
+from src.wakeup import SessionMode, WakeupInput
 
 
 def describe_job(job: Job) -> str:
     """返回可用于后续管理的 ID、执行方式、指令、规则与带时区的下次时间。"""
-    payload: ScheduledInput = job.args[0]
+    payload: WakeupInput = job.args[0]
     next_run = job.next_run_time.isoformat() if job.next_run_time else "已暂停"
     target = payload.creator_session_id if payload.session_mode == "current" else "每次新建会话"
     return (
@@ -36,11 +37,8 @@ async def run_schedule_task(
     try:
         if action not in ("create", "list", "update", "pause", "resume", "cancel"):
             raise ValueError("未知的定时任务操作。")
-        if action in ("create", "list"):
-            if task_id is not None:
-                raise ValueError("创建和查询列表不需要 task_id。")
-        elif not isinstance(task_id, str) or not task_id.strip():
-            raise ValueError("请提供要操作的 task_id。")
+        if action in ("create", "list") and task_id is not None:
+            raise ValueError("创建和查询列表不需要 task_id。")
         if session_mode is not None and (action != "create" or session_mode not in ("current", "new")):
             raise ValueError("仅创建时可选择 current 或 new。")
         if instruction is not None:
@@ -52,17 +50,21 @@ async def run_schedule_task(
         if action not in ("create", "update") and (instruction is not None or trigger is not None):
             raise ValueError("仅创建和修改时可设置指令或时间规则。")
 
+        if action == "list":
+            jobs = manager.list_jobs(session_id)
+            return text_result("\n\n".join(map(describe_job, jobs)) or "当前会话暂无定时任务。")
+        if action == "create":
+            if instruction is None or trigger is None:
+                raise ValueError("创建定时任务必须提供 instruction 和 trigger。")
+            payload = WakeupInput(
+                origin=context.origin, creator_session_id=session_id, session_mode=session_mode or "current", instruction=instruction
+            )
+            job = manager.create(payload, trigger, run_at=run_at, interval_seconds=interval_seconds, cron=cron)
+            return text_result(describe_job(job))
+
+        if not isinstance(task_id, str) or not task_id.strip():
+            raise ValueError("请提供要操作的 task_id。")
         match action:
-            case "list":
-                jobs = manager.list_jobs(session_id)
-                return text_result("\n\n".join(map(describe_job, jobs)) or "当前会话暂无定时任务。")
-            case "create":
-                if instruction is None or trigger is None:
-                    raise ValueError("创建定时任务必须提供 instruction 和 trigger。")
-                payload = ScheduledInput(
-                    origin=context.origin, creator_session_id=session_id, session_mode=session_mode or "current", instruction=instruction
-                )
-                job = manager.create(payload, trigger, run_at=run_at, interval_seconds=interval_seconds, cron=cron)
             case "update":
                 if instruction is None and trigger is None:
                     raise ValueError("请提供新指令或完整时间规则。")

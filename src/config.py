@@ -27,6 +27,7 @@ class Config:
     message_append_mode: "MessageAppendMode" = field(default_factory=lambda: MessageAppendMode.QUEUE)
     queue_size: int = 5  # 每个会话最多等待的消息数。
     session_owner_ttl: int = 60  # 当前轮执行结束后，原来源继续占用的秒数。
+    price_poll_interval: int = field(kw_only=True)  # 价格监听每轮检查的间隔秒数。
     powershell_timeout: int = 120  # PowerShell 工具的单次执行秒数。
     channels: list[dict[str, Any]] = field(default_factory=list, repr=False)  # 通道实例配置，解析后可能包含密钥。
     mcp_servers: dict[str, Any] = field(default_factory=dict, repr=False)  # MCP 服务器配置，可能包含认证信息。
@@ -62,6 +63,8 @@ class Config:
             raise ValueError("queue_size 必须为正整数")
         if type(config.session_owner_ttl) is not int or config.session_owner_ttl < 0:
             raise ValueError("session_owner_ttl 必须为非负整数")
+        if type(config.price_poll_interval) is not int or config.price_poll_interval <= 0:
+            raise ValueError("price_poll_interval 必须为正整数")
         if type(config.powershell_timeout) is not int or config.powershell_timeout <= 0:
             raise ValueError("powershell_timeout 必须为正整数")
         if type(config.long_term_memory_enabled) is not bool:

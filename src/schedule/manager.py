@@ -1,5 +1,5 @@
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -11,50 +11,33 @@ from apscheduler.triggers.base import BaseTrigger
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from uuid6 import uuid7
 
-from src.channels.base import InboundMessage, InboundType, InputSource, ReplyTarget, Submit
+from src.channels.base import InboundMessage, Submit
+from src.wakeup import WakeupInput, build_wakeup_message
 
 # 记录调度器启停和过期计划，不记录任务正文。
 logger = logging.getLogger(__name__)
 
-# 工具与调度层共用的时间规则和会话模式。
+# 工具与调度层共用的时间规则。
 TriggerKind = Literal["date", "interval", "cron"]
-SessionMode = Literal["current", "new"]
+
+# 旧计划的 Job.args 按原模块和类型名反序列化，保留此名称以恢复已有计划。
+ScheduledInput = WakeupInput
 
 
-@dataclass(frozen=True)
-class ScheduledInput:
-    """随 Job.args 持久化，创建会话决定管理范围，入口只用于通知。"""
-
-    origin: ReplyTarget
-    creator_session_id: str
-    session_mode: SessionMode
-    instruction: str
-
-
-async def build_scheduled_message(payload: ScheduledInput) -> InboundMessage:
+async def build_scheduled_message(payload: WakeupInput) -> InboundMessage:
     """
     每次触发生成独立请求，供调度器的成功事件监听器提交。
 
-    每次调用都生成新的请求 ID。current 模式使用创建会话的 ID，new 模式将
-    会话 ID 留空，由消息处理器在执行时创建会话。两种模式都保留原通知入口。
+    调度库保存了本函数的模块路径，保留异步入口供已有计划恢复。
 
     Args:
-        payload (ScheduledInput): 随计划保存的通知入口、创建会话 ID、执行模式和任务指令。
+        payload (WakeupInput): 随计划保存的通知入口、创建会话 ID、执行模式和任务指令。
 
     Returns:
-        InboundMessage: 标记为 SCHEDULED 的聊天请求，尚未提交给 Agent。
+        InboundMessage: 标记为 AUTOMATIC 的聊天请求，尚未提交给 Agent。
     """
-    return InboundMessage(
-        request_id=str(uuid7()),
-        channel_id=payload.origin.channel_id,
-        reply_target=payload.origin.reply_target,
-        session_id=payload.creator_session_id if payload.session_mode == "current" else "",
-        input=payload.instruction,
-        type=InboundType.CHAT,
-        source=InputSource.SCHEDULED,
-    )
+    return build_wakeup_message(payload)
 
 
 class ScheduleManager:
@@ -175,7 +158,7 @@ class ScheduleManager:
 
     def create(
         self,
-        payload: ScheduledInput,
+        payload: WakeupInput,
         trigger: TriggerKind,
         *,
         run_at: str | None = None,
@@ -189,7 +172,7 @@ class ScheduleManager:
         任务 ID 和首次触发时间由调度器生成。
 
         Args:
-            payload (ScheduledInput): 随计划保存的通知入口、创建会话 ID、执行模式和任务指令。
+            payload (WakeupInput): 随计划保存的通知入口、创建会话 ID、执行模式和任务指令。
             trigger (TriggerKind): 触发类型，date 表示一次性，interval 表示固定间隔，cron 表示按日历规则触发。
             run_at (str | None): date 使用的未来时间，采用带时区的 ISO 8601 格式，例如 2027-01-04T09:00:00+08:00。
             interval_seconds (int | None): interval 使用的间隔秒数，必须为正整数。
@@ -208,7 +191,7 @@ class ScheduleManager:
         return self.scheduler.add_job(
             build_scheduled_message,  # func：到期时调用的函数，这里只传函数本身。
             rule,  # trigger：触发器，决定何时调用 func。
-            args=(payload,),  # 传给 func 的位置参数。末尾的逗号表示这是只含一个 ScheduledInput 的元组。
+            args=(payload,),  # 传给 func 的位置参数。末尾的逗号表示这是只含一个 WakeupInput 的元组。
         )
 
     def list_jobs(self, creator_session_id: str) -> list[Job]:

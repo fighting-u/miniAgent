@@ -29,7 +29,7 @@ class InputSource(str, Enum):
     """输入来源仅由后端指定。"""
 
     USER = "user"
-    SCHEDULED = "scheduled"
+    AUTOMATIC = "automatic"  # 定时计划和事件订阅触发的主动请求。
 
 
 @dataclass
@@ -46,7 +46,7 @@ class InboundMessage:
 
     @property
     def origin(self) -> ReplyTarget:
-        """原始请求入口，定时消息保留计划的创建入口。"""
+        """原始请求入口，主动消息保留计划或订阅的创建入口。"""
         return ReplyTarget(self.channel_id, self.reply_target)
 
     @property
@@ -56,9 +56,9 @@ class InboundMessage:
         比如：
         消息排队等候中：
         1. 帮我分析代码
-        2. [定时任务] 提醒我开会
+        2. [主动任务] 提醒我开会
         """
-        return f"[定时任务] {self.input}" if self.source == InputSource.SCHEDULED else self.input
+        return f"[主动任务] {self.input}" if self.source == InputSource.AUTOMATIC else self.input
 
 
 # todo: 后期优化
