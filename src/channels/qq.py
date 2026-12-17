@@ -62,10 +62,9 @@ class QQChannel(Channel):
 
     def __init__(self, channel_id: str, submit: Submit,
                  app_id: str = "", secret: str = "",
-                 is_sandbox: bool = False, startup_timeout: float = 45, session_id: str = "") -> None:
+                 is_sandbox: bool = False, startup_timeout: float = 45) -> None:
         """接收 Config 已解析的凭据；SDK 负责鉴权与 REST，通道管理网关任务。"""
         super().__init__(channel_id, submit)
-        self.session_id = session_id  # 启动时恢复该通道的绑定，后续由明确的 session 事件更新。
         self.app_id = app_id
         self.secret = secret
         self.is_sandbox = is_sandbox
@@ -78,6 +77,13 @@ class QQChannel(Channel):
         self.heartbeat_ack = asyncio.Event()  # 最近一次心跳确认，供连接测试验证。
         self.connected = False  # 当前网关是否完成鉴权。
         self.replies: dict[str, QQReply] = {}  # 请求关联原始 QQ 消息，done 后释放。
+
+        # 主动事件没有用户请求 ID，同一会话串行执行，只暂存尚未收齐的工具批次。
+        self.push_calls: dict[tuple[str, str], list[QQToolCall]] = {}
+
+    def is_available(self, reply_target: str) -> bool:
+        """网关完成鉴权后才可接收审批答复。"""
+        return self.connected
 
     async def _login(self) -> None:
         """延迟加载官方 SDK，避免未启用 QQ 时改变终端进程的日志配置。"""
@@ -212,8 +218,8 @@ class QQChannel(Channel):
             logger.info("忽略非文本或不完整的 QQ 私聊消息：%s", self.channel_id)
             return
         request_id = f"{self.channel_id}:{msg_id}"
-        # 当前实例携带自己的会话选择，历史和长期记忆仍可与其他入口共用。
-        inbound_message = InboundMessage(request_id, self.channel_id, target, self.session_id, text, InboundType.CHAT)
+        # 后端按通道实例和用户 openid 查找绑定，QQ 不缓存会话 ID。
+        inbound_message = InboundMessage(request_id, self.channel_id, target, "", text, InboundType.CHAT)
         if request_id in self.replies:
             logger.info("忽略正在处理的重复 QQ 消息：%s", request_id)
             return
@@ -222,8 +228,11 @@ class QQChannel(Channel):
         self.submit(inbound_message)
 
     async def _send_text(self, reply: QQReply, text: str) -> None:
-        """通过 SDK 发送被动纯文本回复，递增同一原始消息的发送序号。"""
+        """主动发送不携带回复凭据，被动回复递增同一原始消息的发送序号。"""
         if not text:
+            return
+        if not reply.msg_id:
+            await self._push_text(reply.target, text)
             return
         reply.seq += 1
         result = await self.api.post_c2c_message(openid=reply.target, msg_type=0, content=text,
@@ -240,19 +249,33 @@ class QQChannel(Channel):
             for call in reply.calls
         )
         reply.calls.clear()  # 发送失败或取消也不会将上一批带入下一次模型响应。
-        result = await self.api.post_c2c_message(openid=reply.target, msg_type=0, content=text)
+        await self._push_text(reply.target, text)
+
+    async def _push_text(self, target: str, text: str) -> None:
+        """主动发送工具摘要或定时事件，不借用其他请求的消息 ID。"""
+        result = await self.api.post_c2c_message(openid=target, msg_type=0, content=text)
         if result is None:
-            raise RuntimeError("QQ 工具摘要发送未返回结果，可能请求超时")
+            raise RuntimeError("QQ 主动发送未返回结果，可能请求超时")
 
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
-        """把 Runtime 事件转为私聊文本，工具按批发送，助手回答在 done 时发送。"""
-        reply = self.replies[event.request_id]
-        if reply.target != reply_target:
-            raise ValueError("QQ 回复目标与原始消息不匹配")
+        """普通回复保留请求缓存，主动事件即时投递且不改变当前会话。"""
+        key = (reply_target, event.session_id)
+        if event.request_id:
+            reply = self.replies[event.request_id]
+            if reply.target != reply_target:
+                raise ValueError("QQ 回复目标与原始消息不匹配")
+        else:
+            reply = QQReply(reply_target, "")
+            if isinstance(event, TextEvent):
+                await self._send_text(reply, event.text)
+                return
+            if not isinstance(event, ItemsEvent):
+                return
+            # 仅工具结果继承上一事件的调用信息，新模型响应直接替换中断遗留的批次。
+            previous = self.push_calls.pop(key, [])
+            if any(item.get("type") == "function_call_output" for item in event.items):
+                reply.calls = previous
         match event:
-            case OutboundEvent(type=OutboundType.SESSION_CREATED):
-                # 首次创建只保存 ID，不发送 QQ 提示或回显用户消息。
-                self.session_id = event.session_id
             case ItemsEvent():
                 for item in event.items:
                     # todo: 中间内容也发送，但是和最后回答累积为一起发送？感觉不合理
@@ -276,10 +299,18 @@ class QQChannel(Channel):
                         action = json.dumps(item.get("action", {}), ensure_ascii=False, separators=(",", ":"))
                         status = f"状态 {item['status']}" if item.get("status") else "未提供结果详情"
                         reply.calls.append(QQToolCall(None, "web_search", _preview(action), _preview(status)))
+                if not event.request_id:
+                    if any(call.result is None for call in reply.calls):
+                        self.push_calls[key] = reply.calls
+                    await self._send_text(reply, "\n\n".join(reply.texts))
                 await self._send_tool_summary(reply)
             case SessionEvent(type=OutboundType.SESSION):
-                self.session_id = event.session_id
-                await self._send_text(reply, f"{event.title}：{event.session_id}")
+                # 切换会话仅清理该用户旧会话未完成的摘要，不影响其他用户或当前批次。
+                for pending_key in list(self.push_calls):
+                    if pending_key[0] == reply_target and pending_key != key:
+                        self.push_calls.pop(pending_key)
+                text = f"{event.title}：{event.session_id}" if event.session_id else event.title
+                await self._send_text(reply, text)
             case SessionListEvent():
                 lines = [f"{number}. {entry.preview}" for number, entry in enumerate(event.sessions, start=1)]
                 if lines:
@@ -309,6 +340,7 @@ class QQChannel(Channel):
             self.task = None
         self.connected = False
         self.replies.clear()
+        self.push_calls.clear()
         if self.http is not None:
             await self.http.close()
             self.http = None

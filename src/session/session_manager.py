@@ -8,8 +8,8 @@ from typing import Any
 
 from uuid6 import uuid7
 
-from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
-from src.channels.base import InboundMessage, ItemsEvent, MessageDispatcher, SessionEntry
+from src.prompt.developer import MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SCHEDULED_INPUT_PREFIX, SESSION_PROMPT
+from src.channels.base import InboundMessage, InputSource, ItemsEvent, MessageDispatcher, OutboundEvent, ReplyTarget, SessionEntry
 from src.common.common import extract_total_tokens, to_openai_tool_output
 from src.config import PROJECT_ROOT, Config
 from src.memory.memory import memory_catalog
@@ -28,6 +28,13 @@ def serializable(item: Any) -> Any:
     return item.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(item, "model_dump") else item
 
 
+def build_input_message(message: InboundMessage) -> dict[str, str]:
+    """按每条输入的来源决定角色，正常落盘、记忆召回和中断补记共用。"""
+    if message.source == InputSource.SCHEDULED:
+        return {"type": "message", "role": "developer", "content": SCHEDULED_INPUT_PREFIX + message.input}
+    return {"type": "message", "role": "user", "content": message.input}
+
+
 class SessionManager:
     """管理会话状态与入口绑定，JSONL 操作委托给 storage。"""
 
@@ -42,11 +49,13 @@ class SessionManager:
         self.message_types = storage.BASE_MESSAGE_TYPES.union(f"{name}_call" for name in config.model_hosted_tools)
         self.session_owner_ttl = config.session_owner_ttl  # 当前轮结束后，原来源继续占用的秒数。
         self.sessions: dict[str, Session] = {}  # 已加载或尚未落盘的会话状态。
-        self.bindings_path = root / "bindings"  # 稳定通道实例 ID 到会话 ID 的 JSON 映射。
-        # key: channel_id, value: session_id
-        self.bindings: dict[str, str] = (
-            json.loads(self.bindings_path.read_text(encoding="utf-8")) if self.bindings_path.exists() else {}
-        )  # 只由常驻端修改。
+        # 终端连接 ID 只在当前进程有效，按配置的实例类型区分，不能依赖通道名称。
+        self.terminal_ids: set[str] = {item["id"] for item in config.channels if item["type"] == "terminal"}
+        self.bindings_path = root / "bindings"  # 按通道和稳定回复目标分层保存。
+        self.defaults_path = root / "terminal_defaults"  # 各终端通道下次打开窗口时采用的默认会话。
+        self.bindings: dict[ReplyTarget, str] = {}  # 实际选择，终端连接只在内存中登记。
+        self.terminal_defaults: dict[str, str] = {}
+        self._load_bindings()
 
     @staticmethod
     def new_session_id() -> str:
@@ -96,52 +105,139 @@ class SessionManager:
             for entry in storage.list_sessions(self.root)
         ]
 
-    def try_acquire_session_lock(self, session: Session, requester_id: str) -> bool:
-        """同步判断并登记占用；执行中（含同来源）或其他来源未过期时直接拒绝，不等待。"""
+    def can_interact(self, target: ReplyTarget | None, session_id: str) -> bool:
+        """仅选中该会话且当前可用的入口可以交互，终端启动默认值不参与判断。"""
+        if target is None or self.bindings.get(target) != session_id:
+            return False
+        channel = self.message_dispatcher.channels.get(target.channel_id)
+        return channel is not None and channel.is_available(target.reply_target)
+
+    def scheduled_target(self, session: Session, origin: ReplyTarget) -> ReplyTarget | None:
+        """空闲时优先沿用有效占有者，其次为仍绑定本会话的创建入口。"""
+        if session.expires_at > monotonic() and self.can_interact(session.owner, session.id):
+            return session.owner
+        return origin if self.can_interact(origin, session.id) else None
+
+    def try_acquire_session_lock(self, session: Session, target: ReplyTarget | None) -> bool:
+        """消费期间始终独占，后台运行允许没有交互入口。"""
         # 因为是协程，所以不会出现多线程抢夺同一把锁的风险，所以其实没有加锁
         if math.isinf(session.expires_at):
             return False
-        if session.owner_id and session.owner_id != requester_id and session.expires_at > monotonic():
+        if session.owner != target and session.expires_at > monotonic() and self.can_interact(session.owner, session.id):
             return False
-        if session.owner_id != requester_id:
-            logger.info("会话session_id=%s 由 requester_id=%s 占用", session.id, requester_id)
-        session.owner_id = requester_id
+        session.owner = target
         session.expires_at = float("inf")
         return True
 
     def release_session_lock(self, session: Session) -> None:
-        """正常结束或中断补记完成后清除轮次，保留原来源的占用期限。"""
+        """仅为仍可交互的入口保留占用期限。"""
         session.active_turn = None
-        session.expires_at = monotonic() + self.session_owner_ttl
-        logger.info("会话执行结束，保留占用 %s 秒：session_id=%s owner_id=%s", self.session_owner_ttl, session.id, session.owner_id)
+        if self.can_interact(session.owner, session.id):
+            session.expires_at = monotonic() + self.session_owner_ttl
+        else:
+            session.owner = None
+            session.expires_at = 0.0
 
     async def history(self, session_id: str) -> list[dict[str, Any]]:
         """直接复制历史快照；空标识返回空白，不创建或修改会话。"""
         if not session_id:
             return []
         session = self.get(session_id)
+        if session is None:
+            raise ValueError("会话不存在或已删除。")
         return deepcopy([serializable(item) for item in session.messages])
 
-    def get_binding(self, channel_id: str) -> str:
-        """读取入口绑定；目标已被删除时清除绑定并恢复为空白。"""
-        session_id = self.bindings.get(channel_id, "")
-        if session_id and not any(entry.id == session_id for entry in self.list_sessions()):
-            logger.warning("入口绑定的会话已不存在：binding_key=%s session_id=%s", channel_id, session_id)
-            self.bind(channel_id, "")
-            return ""
-        return session_id
+    def _load_bindings(self) -> None:
+        """启动时恢复稳定入口绑定和终端默认值，跳过已删除的会话。
 
-    def bind(self, channel_id: str, session_id: str) -> None:
-        """保存入口选择，通过临时文件替换；空字符串表示下次打开空白会话。"""
-        if self.bindings.get(channel_id) == session_id:
+        旧版按通道保存的终端选择可直接作为启动默认值。旧 QQ 记录缺少 openid，
+        无法确定所属用户，需用户通过 /resume 重新选择。
+        """
+        has_defaults = self.defaults_path.exists()
+        if has_defaults:
+            self.terminal_defaults = json.loads(self.defaults_path.read_text(encoding="utf-8"))
+        if self.bindings_path.exists():
+            stored = json.loads(self.bindings_path.read_text(encoding="utf-8"))
+            for channel_id, targets in stored.items():
+                if isinstance(targets, str):
+                    if channel_id in self.terminal_ids:
+                        if not has_defaults:
+                            self.terminal_defaults[channel_id] = targets
+                    elif targets:
+                        logger.warning("旧绑定缺少回复目标，请通过 /resume 恢复会话：channel=%s", channel_id)
+                    continue
+                for reply_target, session_id in targets.items():
+                    self.bindings[ReplyTarget(channel_id, reply_target)] = session_id
+
+        # 仅检查文件名，不为恢复绑定读取所有会话内容。
+        existing = {path.stem for path in self.root.glob("*/*/*/*.jsonl")}
+        self.bindings = {target: sid for target, sid in self.bindings.items() if sid in existing}
+        self.terminal_defaults = {key: sid for key, sid in self.terminal_defaults.items() if sid in existing}
+        if self.terminal_defaults and not has_defaults:
+            self._write_mapping(self.defaults_path, self.terminal_defaults)
+
+    @staticmethod
+    def _write_mapping(path: Path, data: dict[str, str] | dict[str, dict[str, str]]) -> None:
+        """通过同目录临时文件替换绑定文件，避免写入中断留下不完整的 JSON。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+
+    def _save_bindings(self, bindings: dict[ReplyTarget, str]) -> None:
+        """将稳定入口按通道和回复目标分组写盘，排除终端连接 UUID。"""
+        stored: dict[str, dict[str, str]] = {}
+        for target, session_id in bindings.items():
+            if target.channel_id not in self.terminal_ids:
+                stored.setdefault(target.channel_id, {})[target.reply_target] = session_id
+        self._write_mapping(self.bindings_path, stored)
+
+    def disconnect(self, target: ReplyTarget) -> None:
+        """移除当前入口的选择。仅释放自己的空闲占用，消费中的会话仍保持独占。"""
+        old = self.sessions.get(self.bindings.pop(target, ""))
+        if old is not None and old.owner == target and not math.isinf(old.expires_at):
+            old.owner = None
+            old.expires_at = 0.0
+
+    def _save_terminal_default(self, channel_id: str, session_id: str) -> None:
+        """记录下次打开终端窗口时的默认会话，/new 清空该通道的默认值。"""
+        if self.terminal_defaults.get(channel_id, "") == session_id:
             return
-        bindings = {**self.bindings, channel_id: session_id}
-        self.root.mkdir(parents=True, exist_ok=True)
-        temporary = self.bindings_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(bindings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(self.bindings_path)
-        self.bindings = bindings
-        logger.info("已保存入口会话绑定：binding_key=%s session=%s", channel_id, session_id)
+        defaults = self.terminal_defaults.copy()
+        if session_id:
+            defaults[channel_id] = session_id
+        else:
+            defaults.pop(channel_id)
+        self._write_mapping(self.defaults_path, defaults)
+        self.terminal_defaults = defaults
+
+    def bind(self, target: ReplyTarget, session_id: str, *, persist: bool = True) -> None:
+        """更新入口当前选择，空 ID 表示清除绑定。
+
+        Args:
+            target (ReplyTarget): QQ 用户或具体终端窗口。
+            session_id (str): 入口选择的会话 ID。
+            persist (bool): 终端菜单查询历史时传 False，仅登记窗口选择。
+                后续正常聊天即使没有换绑，也要更新终端启动默认值。
+        """
+        channel_id = target.channel_id
+        if persist and channel_id in self.terminal_ids:
+            self._save_terminal_default(channel_id, session_id)
+        if self.bindings.get(target, "") == session_id:
+            return
+
+        if persist and channel_id not in self.terminal_ids:
+            bindings = self.bindings.copy()
+            if session_id:
+                bindings[target] = session_id
+            else:
+                bindings.pop(target)
+            self._save_bindings(bindings)
+
+        self.disconnect(target)
+        if session_id:
+            self.bindings[target] = session_id
+        logger.info("入口会话选择已更新：channel=%s session=%s", channel_id, session_id)
 
     def recover_pending_tools(self, session: Session) -> list[dict[str, Any]]:
         """由调用方取得会话占用，补齐中断工具调用结果并追加到内存历史。"""
@@ -152,12 +248,12 @@ class SessionManager:
         return results
 
     def record_pending_inputs(self, session: Session, recalled_memories: str = "") -> None:
-        """按本轮接收顺序逐条构造用户消息，首次落盘时一并写入会话前缀。"""
+        """按本轮接收顺序逐条构造输入消息，首次落盘时一并写入会话前缀。"""
         pending = session.active_turn.pending_inputs
         if not pending:
             return
         # todo: 这顺序正确吗？先用户再长期更符合逻辑吧？待调研codex
-        items = [{"type": "message", "role": "user", "content": request.input} for request in pending]
+        items = [build_input_message(request) for request in pending]
         if recalled_memories:
             content = RECALLED_MEMORY_PROMPT.format(memories=recalled_memories)
             items.append({"type": "message", "role": "developer", "content": content})
@@ -197,12 +293,24 @@ class SessionManager:
         storage.append_items(session, items, model_name=model_name, is_error=is_error, message_types=self.message_types)
         session.messages.extend(items)
 
+    async def send_turn_event(
+        self, session: Session, request: InboundMessage, event: OutboundEvent,
+    ) -> ReplyTarget | None:
+        """普通轮回复原请求，定时轮只推送给实时交互者，返回实际接手事件的入口。"""
+        if request.source == InputSource.USER:
+            return request.origin if await self.message_dispatcher.send(request, event) else None
+        target = session.owner
+        if target is None or not self.can_interact(target, session.id):
+            return None
+        event.session_id = session.id
+        return target if await self.message_dispatcher.push(target, event) else None
+
     async def dispatch_items(
         self, inbound_message: InboundMessage, items: list[Any], *, output_preview: str | None = None,
-    ) -> None:
+    ) -> ReplyTarget | None:
         """序列化并发送展示事件，工具预览仅替换事件中的输出。"""
         event_items = [{**item, "output": output_preview} if output_preview is not None else serializable(item) for item in items]
-        await self.message_dispatcher.send(inbound_message, ItemsEvent(items=event_items))
+        return await self.send_turn_event(self.sessions[inbound_message.session_id], inbound_message, ItemsEvent(items=event_items))
 
     def record_usage(self, session: Session, source: str, usage: Any) -> None:
         """持久化响应实际报告的 token 用量并更新内存基准与累计数；缺 usage 时不编造记录。"""
@@ -244,12 +352,20 @@ class SessionManager:
     def delete(self, del_session_id: str) -> None:
         """删除没有执行中任务的会话，并清除所有指向该会话的持久化绑定。"""
         session = self.get(del_session_id)
+        if session is None:
+            raise ValueError("会话不存在或已删除。")
         if session.active_turn is not None:
             raise ValueError("该会话仍在执行或处理中断，请稍后删除。")
         if session.persisted:
             storage.delete(session.path, self.root)
         self.sessions.pop(del_session_id)
-        for channel_id, session_id in list(self.bindings.items()):
-            if session_id == del_session_id:
-                self.bind(channel_id, "")
+        removed = [target for target, selected in self.bindings.items() if selected == del_session_id]
+        for target in removed:
+            self.bindings.pop(target)
+        if any(target.channel_id not in self.terminal_ids for target in removed):
+            self._save_bindings(self.bindings)
+        defaults = {key: sid for key, sid in self.terminal_defaults.items() if sid != del_session_id}
+        if defaults != self.terminal_defaults:
+            self._write_mapping(self.defaults_path, defaults)
+            self.terminal_defaults = defaults
         logger.info("已删除会话：%s", del_session_id)

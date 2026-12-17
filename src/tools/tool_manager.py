@@ -13,6 +13,7 @@ from src.hook.hook import HookManager
 from src.security.tool_guard import audit_tool_request
 from src.session.session import Session, check_stop
 from src.session.session_manager import SessionManager
+from src.schedule.manager import ScheduleManager
 from src.tools.local_tools import register_local_tools
 from src.tools.mcp_manager import MCPManager
 from src.tools.tool import Tool, ToolContext, ToolResult, text_result
@@ -24,8 +25,10 @@ logger = logging.getLogger(__name__)
 class ToolManager:
     """管理本地和 MCP 工具的执行，汇总这两类工具和模型托管工具的声明。"""
 
-    def __init__(self, config: Config, session_manager: SessionManager, hook_manager: HookManager) -> None:
+    def __init__(self, config: Config, session_manager: SessionManager, hook_manager: HookManager,
+                 schedule_manager: ScheduleManager) -> None:
         """创建各 turn 共用的工具注册表和 MCP 管理器。"""
+        self.schedule_manager = schedule_manager  # 与 Runtime 共用调度器。
         self._config = config
         self.session_manager = session_manager  # 保存工具结果，并通过会话的消息分发器发送审批请求。
         self._hook_manager = hook_manager  # 触发工具执行前后的 Hook。
@@ -100,7 +103,7 @@ class ToolManager:
         self._hook_manager.trigger("PreToolUse", call, arguments)
         # 统一审计工具请求，先检查高危规则，再检查是否需要审批。
         feedback = await audit_tool_request(
-            call.name, arguments, self._config, context, session, inbound_message, self.session_manager.message_dispatcher,
+            call.name, arguments, self._config, context, session, inbound_message, self.session_manager,
         )
         if feedback is not None:
             return text_result(feedback, is_error=True)

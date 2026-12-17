@@ -32,3 +32,16 @@ UPDATE_PLAN_REMINDER = (
     "系统提醒：已连续 {interval} 批工具调用未更新任务计划。"
     "请核对实际进度，如有变化请使用 update_plan 更新计划。\n当前计划：{plan}"
 )
+
+
+# 只标记定时触发的指令，区分记忆、环境说明和 Hook 消息。
+SCHEDULED_INPUT_PREFIX = "[定时任务] "
+
+
+def scheduled_input_text(message: object) -> str | None:
+    """取出定时指令正文，其他消息返回 None。"""
+    if isinstance(message, dict) and message.get("role") == "developer":
+        content = message.get("content")
+        if isinstance(content, str) and content.startswith(SCHEDULED_INPUT_PREFIX):
+            return content[len(SCHEDULED_INPUT_PREFIX):]
+    return None

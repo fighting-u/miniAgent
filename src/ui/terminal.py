@@ -22,85 +22,110 @@ class TerminalClient:
         self.ui = ui
         self.session_id = ""
         self.connection: Any = None
+        self.pending: dict[str, asyncio.Queue[dict[str, Any]]] = {}  # 仅收集需要等待的查询和切换结果。
+        self.approvals: set[str] = set()  # 按会话区分审批，只有输入循环读取键盘。
 
     async def request(self, text: str = "", request_type: InboundType = InboundType.CHAT,
                       session_id: str | None = None) -> list[dict[str, Any]]:
-        """发送文本或显式查询；查询成功后由客户端采用目标会话并渲染。"""
+        """等待菜单查询和会话切换。普通聊天发出即返回，首次创建只等到取得会话 ID。"""
         request_id = uuid4().hex
-        await self.connection.send(json.dumps({"request_id": request_id,
-                                              "session_id": self.session_id if session_id is None else session_id,
-                                              "type": request_type,
-                                              "input": text}, ensure_ascii=False))
-        events = []
-        # TODO：将输入与收包并发处理，支持聊天期间发送 /stop，并按 request_id 分发各请求的事件。
+        selected = self.session_id if session_id is None else session_id
+        command = text.split(maxsplit=1)[0] if text else ""
+        wait = request_type != InboundType.CHAT or command in {"/new", "/resume", "/delete"} or not selected
+        if wait:
+            self.pending[request_id] = asyncio.Queue()
+        try:
+            await self.connection.send(json.dumps({
+                "request_id": request_id, "session_id": selected, "type": request_type, "input": text,
+            }, ensure_ascii=False))
+            events = []
+            while wait:
+                event = await self.pending[request_id].get()
+                events.append(event)
+                if event["type"] in (OutboundType.DONE, OutboundType.SESSION_CREATED):
+                    break
+            return events
+        finally:
+            self.pending.pop(request_id, None)
+
+    async def _receive(self) -> None:
+        """唯一的 WebSocket 读取者。主动事件也即时展示，不占用键盘输入。"""
         while True:
             event = json.loads(await self.connection.recv())
-            if event.get("request_id", request_id) != request_id:
-                continue
-            events.append(event)
+            request_id = event.get("request_id", "")
             kind = event["type"]
-            if kind == OutboundType.SESSION_CREATED:
+            session_id = event["session_id"]
+            if request_id and kind == OutboundType.SESSION_CREATED:
                 # 首次创建只保存 ID；输入已在本地展示，不清屏或重复回显。
-                self.session_id = event["session_id"]
-            elif kind in (OutboundType.SESSION, OutboundType.SESSION_HISTORY):
-                self.session_id = event["session_id"]
+                self.session_id = session_id
+            elif request_id and kind in (OutboundType.SESSION, OutboundType.SESSION_HISTORY):
+                self.session_id = session_id
                 if self.ui is None:
                     self.ui = TerminalUI(event.get("model", ""), event.get("workdir"))
                 self.ui.show_session(event["items"], event["title"])
             elif kind == OutboundType.ITEMS:
                 self.ui.show_items(event["items"])
-            elif kind in (OutboundType.ERROR, OutboundType.STATUS):
-                print(event["text"])
             elif kind == OutboundType.REQUEST_APPROVAL:
-                print(event["text"])
-                answer = (await self.ui.read_input()).strip()
-                while answer not in {"yes", "no"}:
-                    answer = (await self.ui.read_input()).strip()
-                await self.connection.send(json.dumps({
-                    "request_id": uuid4().hex,
-                    "session_id": event["session_id"],
-                    "type": InboundType.CHAT,
-                    "input": answer,
-                }))
-            elif kind == OutboundType.USAGE_SUMMARY:
+                self.approvals.add(session_id)
+                print(f"[审批 · 会话 {session_id}] {event['text']}")
+            elif kind in (OutboundType.ERROR, OutboundType.STATUS, OutboundType.USAGE_SUMMARY):
                 print(event["text"])
             elif kind == OutboundType.QUEUE_RETURNED:
-                # TODO：支持并发输入后清空排队区，将 "\n".join(event["messages"]) 放回输入框，等待用户提交。
-                print("已中断当前任务。")
-            elif kind == OutboundType.DONE:
-                return events
+                print("已中断当前任务。以下排队消息已清空，如需继续请重新发送：")
+                print("\n".join(event["messages"]))
+            if request_id in self.pending:
+                self.pending[request_id].put_nowait(event)
+
+    async def _read_commands(self) -> None:
+        """聊天、审批和菜单串行读取输入，模型运行时仍可发出控制命令。"""
+        await self.request(request_type=InboundType.GET_HISTORY)
+        while True:
+            try:
+                text = (await self.ui.read_input()).strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not text:
+                continue
+            if text == "/q":
+                break
+            if text in {"/resume", "/delete"}:
+                events = await self.request(request_type=InboundType.LIST_SESSIONS)
+                entries = next((event["sessions"] for event in events if event["type"] == OutboundType.SESSIONS), [])
+                selected = await self.ui.choose_session(entries, action="删除" if text == "/delete" else "恢复")
+                if selected is None:
+                    continue
+                if text == "/resume":
+                    await self.request(request_type=InboundType.GET_HISTORY, session_id=selected)
+                    continue
+                if text == "/delete":
+                    info = next(entry for entry in entries if entry["id"] == selected)
+                    if not await self.ui.confirm_delete(info, selected == self.session_id):
+                        print("已取消删除。")
+                        continue
+                text = f"{text} {selected}" + (" confirm" if text == "/delete" else "")
+            if text in {"yes", "no"} and self.session_id in self.approvals:
+                approval_session = self.session_id
+                self.approvals.remove(approval_session)
+                await self.request(text, session_id=approval_session)
+                continue
+            if text == "/stop":
+                self.approvals.discard(self.session_id)
+            await self.request(text)
 
     async def run(self) -> None:
-        """连接常驻端，保留原终端输入、选择菜单和二次确认操作。"""
+        """收包和输入同时运行，任一退出时收回另一任务。"""
         # 本机连接不走环境代理；退出客户端只关闭连接，不取消常驻端任务。
         async with connect(self.url, proxy=None, max_size=None) as connection:
             self.connection = connection
-            await self.request(request_type=InboundType.GET_HISTORY)
-            while True:
-                try:
-                    text = (await self.ui.read_input()).strip()
-                except (EOFError, KeyboardInterrupt):
-                    break
-                if not text:
-                    continue
-                if text == "/q":
-                    break
-                if text in {"/resume", "/delete"}:
-                    events = await self.request(request_type=InboundType.LIST_SESSIONS)
-                    entries = next((event["sessions"] for event in events if event["type"] == OutboundType.SESSIONS), [])
-                    selected = await self.ui.choose_session(entries, action="删除" if text == "/delete" else "恢复")
-                    if selected is None:
-                        continue
-                    if text == "/resume":
-                        await self.request(request_type=InboundType.GET_HISTORY, session_id=selected)
-                        continue
-                    if text == "/delete":
-                        info = next(entry for entry in entries if entry["id"] == selected)
-                        if not await self.ui.confirm_delete(info, selected == self.session_id):
-                            print("已取消删除。")
-                            continue
-                    text = f"{text} {selected}" + (" confirm" if text == "/delete" else "")
-                await self.request(text)
+            tasks = [asyncio.create_task(self._receive()), asyncio.create_task(self._read_commands())]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         print("终端已断开，常驻程序继续运行。")
 
 

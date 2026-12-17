@@ -24,7 +24,7 @@ class ChannelManager:
         self.config = config
         self.message_dispatcher = message_dispatcher
         self.submit = submit  # 原样传给通道，不在管理器中处理请求。
-        self.session_manager = session_manager  # 创建 QQ 实例时注入该入口持久化的会话选择。
+        self.session_manager = session_manager  # 终端连接关闭时清理该窗口的绑定。
 
     async def add(self, settings: dict[str, Any]) -> None:
         """启动前注册实例以支持即时回复，启动失败时移除注册。"""
@@ -35,8 +35,8 @@ class ChannelManager:
         if settings["type"] not in CHANNEL_TYPES:
             raise ValueError(f"未知通道类型：{settings['type']}")
         options = dict(settings.get("options", {}))
-        if settings["type"] == "qq":
-            options["session_id"] = self.session_manager.get_binding(channel_id)
+        if settings["type"] == "terminal":
+            options["on_disconnect"] = self.session_manager.disconnect
         channel = CHANNEL_TYPES[settings["type"]](channel_id, self.submit, **options)
         # 通道在 start 返回前就可能提交输入，先注册才能正确分发首条回复。
         self.message_dispatcher.channels[channel_id] = channel

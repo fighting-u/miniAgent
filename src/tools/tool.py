@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from src.channels.base import ReplyTarget
+
 if TYPE_CHECKING:
     from src.tools.local_tools import Plan
 
@@ -14,6 +16,8 @@ class ToolContext:
 
     plan: "Plan"  # 当前 turn 的任务计划。
     cwd: Path  # 当前 turn 的工作目录
+    origin: ReplyTarget  # 本轮首条请求入口，接管和追加不修改。
+    session_id: str  # 本轮实际执行会话，决定定时任务的管理范围。
 
 
 @dataclass

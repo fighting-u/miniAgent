@@ -198,12 +198,12 @@ class ContextCompactor:
             limit,
             effective_window,
         )
-        await self.session_manager.message_dispatcher.send(
-            inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文接近窗口上限，正在自动压缩...")
+        await self.session_manager.send_turn_event(
+            session, inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文接近窗口上限，正在自动压缩...")
         )
         await self.compact(session, phase=phase)
-        await self.session_manager.message_dispatcher.send(
-            inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文已自动压缩。")
+        await self.session_manager.send_turn_event(
+            session, inbound_message, TextEvent(type=OutboundType.STATUS, text="上下文已自动压缩。")
         )
         return True
 

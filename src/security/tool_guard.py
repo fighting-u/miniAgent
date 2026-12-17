@@ -2,9 +2,10 @@ import asyncio
 import logging
 from typing import Any
 
-from src.channels.base import InboundMessage, MessageDispatcher, OutboundType, TextEvent
+from src.channels.base import InboundMessage, OutboundType, TextEvent
 from src.config import Config
 from src.session.session import Session
+from src.session.session_manager import SessionManager
 from src.tools.local_tools import check_remove_item, deletion_entry, resolve_path
 from src.tools.tool import ToolContext
 
@@ -91,18 +92,21 @@ def check_approval_required(tool_name: str, tool_args: dict[str, Any], config: C
 
 async def request_tool_approval(
     tool_name: str, arguments: dict[str, Any], session: Session,
-    inbound_message: InboundMessage, message_dispatcher: MessageDispatcher,
+    inbound_message: InboundMessage, session_manager: SessionManager,
 ) -> str | None:
     """在同一会话内排队等待用户审批，返回 None 表示通过，返回字符串作为工具结果。"""
     async with session.approval_lock:
         # 08：等待审批锁期间可能已收到中断，不再创建审批或发送提示。
         if session.active_turn.stop_finished is not None:
             return "本次中断，工具未执行"
+        if not session_manager.can_interact(session.owner, session.id):
+            logger.warning("会话没有可交互的审批入口：session=%s", session.id)
+            return "当前会话没有可交互的审批入口，工具未执行。请向用户说明。"
         pending_approval = asyncio.get_running_loop().create_future()
         session.pending_approval = pending_approval
         try:
-            sent = await message_dispatcher.send(
-                inbound_message, TextEvent(type=OutboundType.REQUEST_APPROVAL, text=f"模型请求调用工具 {tool_name} ，参数：{arguments}\n请输入 yes 或 no进行审核")
+            sent = await session_manager.send_turn_event(
+                session, inbound_message, TextEvent(type=OutboundType.REQUEST_APPROVAL, text=f"模型请求调用工具 {tool_name} ，参数：{arguments}\n请输入 yes 或 no进行审核")
             )
             if not sent:
                 return "该工具请求敏感，需用户审核，但审核提示发送失败，工具未执行。"
@@ -113,7 +117,7 @@ async def request_tool_approval(
 
 async def audit_tool_request(
     tool_name: str, tool_args: dict[str, Any], config: Config, context: ToolContext,
-    session: Session, inbound_message: InboundMessage, message_dispatcher: MessageDispatcher,
+    session: Session, inbound_message: InboundMessage, session_manager: SessionManager,
 ) -> str | None:
     """依次检查硬拒绝和审批规则，返回拦截反馈或允许执行的 None。"""
     if tool_name == "powershell":
@@ -124,5 +128,5 @@ async def audit_tool_request(
     feedback = check_approval_required(tool_name, tool_args, config, context)
     if feedback is not None:
         logger.warning("工具请求 %s（参数：%r）需要用户审批：%s", tool_name, tool_args, feedback)
-        return await request_tool_approval(tool_name, tool_args, session, inbound_message, message_dispatcher)
+        return await request_tool_approval(tool_name, tool_args, session, inbound_message, session_manager)
     return None

@@ -17,6 +17,21 @@ class InboundType(str, Enum):
     LIST_SESSIONS = "list_sessions"  # 查询可选择的会话列表。
 
 
+@dataclass(frozen=True)
+class ReplyTarget:
+    """唯一标识通道中的一个实际回复目标。"""
+
+    channel_id: str
+    reply_target: str
+
+
+class InputSource(str, Enum):
+    """输入来源仅由后端指定。"""
+
+    USER = "user"
+    SCHEDULED = "scheduled"
+
+
 @dataclass
 class InboundMessage:
     """通道转换后的统一输入，回复地址由接收通道绑定。"""
@@ -27,6 +42,23 @@ class InboundMessage:
     session_id: str  # 本次输入所属会话；首次连接或/new后第一次为空。
     input: str  # 普通问题或斜杠命令。
     type: InboundType  # 请求目的；历史和列表查询不使用 input。
+    source: InputSource = InputSource.USER
+
+    @property
+    def origin(self) -> ReplyTarget:
+        """原始请求入口，定时消息保留计划的创建入口。"""
+        return ReplyTarget(self.channel_id, self.reply_target)
+
+    @property
+    def queue_text(self) -> str:
+        """
+        队列展示标识不写入原指令。
+        比如：
+        消息排队等候中：
+        1. 帮我分析代码
+        2. [定时任务] 提醒我开会
+        """
+        return f"[定时任务] {self.input}" if self.source == InputSource.SCHEDULED else self.input
 
 
 # todo: 后期优化
@@ -124,6 +156,10 @@ class Channel(ABC):
         """启动协议连接或监听；成功返回 True，可跳过的连接失败返回 False。"""
 
     @abstractmethod
+    def is_available(self, reply_target: str) -> bool:
+        """目标当前能否收发交互事件。"""
+
+    @abstractmethod
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
         """向本通道内的指定目标发送事件。"""
 
@@ -143,11 +179,19 @@ class MessageDispatcher:
         """回填请求关联信息并发送；断线不会向上中断 Agent。"""
         event.request_id = inbound_message.request_id
         event.session_id = inbound_message.session_id
+        return await self._deliver(inbound_message.origin, event)
+
+    async def push(self, target: ReplyTarget, event: OutboundEvent) -> bool:
+        """主动事件只携带执行会话，不关联用户请求。"""
+        event.request_id = ""
+        return await self._deliver(target, event)
+
+    async def _deliver(self, target: ReplyTarget, event: OutboundEvent) -> bool:
+        """回复和主动推送统一处理投递异常。"""
         try:
-            await self.channels[inbound_message.channel_id].send(inbound_message.reply_target, event)
+            await self.channels[target.channel_id].send(target.reply_target, event)
             return True
         except Exception:
             logger.warning("事件发送失败：request=%s session=%s channel=%s target=%s",
-                           inbound_message.request_id, inbound_message.session_id, inbound_message.channel_id,
-                           inbound_message.reply_target, exc_info=True)
+                           event.request_id, event.session_id, target.channel_id, target.reply_target, exc_info=True)
             return False

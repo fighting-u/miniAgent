@@ -15,6 +15,7 @@ from functools import partial
 from src.config import Config, PROJECT_ROOT
 from src.prompt.developer import CREATE_PLAN_REMINDER, UPDATE_PLAN_REMINDER
 from src.memory.memory import load_memory
+from src.tools.schedule_tools import run_schedule_task
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
 from src.tools.tool import ImageContent, TextContent, ToolContext, ToolResult, text_result
 
@@ -568,4 +569,31 @@ def register_local_tools(registry: "ToolManager", config: Config) -> None:
         description="获取系统本地当前时间，以带时区偏移的 ISO 8601 格式返回，精确到秒，例如 2026-11-11T15:30:45+08:00。",
         parameters={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         strict=True,
+    )
+
+    registry.register_local_tool(
+        name="schedule_task",
+        func=partial(run_schedule_task, manager=registry.schedule_manager),
+        description=(
+            "创建、列出、修改、暂停、恢复或取消当前会话创建的定时任务。相对时间先用 get_current_time 确认本地时间。"
+            "创建需提供指令和时间规则。修改可提供新指令或完整时间规则。除创建和列出外必须指定任务 ID。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["create", "list", "update", "pause", "resume", "cancel"]},
+                "task_id": {"type": "string"},
+                "instruction": {"type": "string", "description": "到期时交给模型执行的完整指令。"},
+                "session_mode": {"type": "string", "enum": ["current", "new"],
+                                 "description": "仅创建时指定，默认在创建会话执行，new 每次新建会话。"},
+                "trigger": {"type": "string", "enum": ["date", "interval", "cron"]},
+                "run_at": {"type": "string", "description": "date 专用，带时区的 ISO 8601 未来时间。"},
+                "interval_seconds": {"type": "integer", "minimum": 1, "description": "interval 专用，间隔秒数。"},
+                "cron": {"type": "string", "description": "cron 专用，本地时区五段表达式，如 0 9 * * mon-fri。"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+        strict=False,
+        uses_context=True,
     )

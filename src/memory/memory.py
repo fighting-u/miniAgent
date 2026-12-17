@@ -9,6 +9,7 @@ import yaml
 from openai import AsyncOpenAI
 
 from src.common.common import log_llm_usage
+from src.prompt.developer import scheduled_input_text
 from src.prompt.memory import EXTRACT_INSTRUCTIONS, EXTRACT_PROMPT, RECALL_INSTRUCTIONS, RECALL_PROMPT
 from src.tools.tool import ToolResult, text_result
 from src.config import Config, PROJECT_ROOT
@@ -196,10 +197,11 @@ def recent_user_text(messages: list[Any], max_turns: int = RECENT_USER_TURNS) ->
     """逆序收集最近的用户文本，作为相关记忆选择查询。"""
     turns = []
     for message in reversed(messages):
-        if not isinstance(message, dict) or message.get("role") != "user":
+        scheduled = scheduled_input_text(message)
+        if scheduled is None and (not isinstance(message, dict) or message.get("role") != "user"):
             continue
         # TODO: 后续区分真实用户请求和规划提醒等 Harness 内部 user 消息。
-        text = message_text(message).strip()
+        text = (scheduled if scheduled is not None else message_text(message)).strip()
         if text:
             turns.append(text)
         if len(turns) == max_turns:

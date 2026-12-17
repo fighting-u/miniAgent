@@ -10,6 +10,7 @@ from src.compact.compactor import ContextCompactor
 from src.config import Config, PROJECT_ROOT
 from src.hook.hook import HookManager
 from src.message_process.message_processor import MessageProcessor
+from src.schedule.manager import ScheduleManager
 from src.session.session_manager import SessionManager
 from src.session.storage import SESSION_DIR_NAME
 from src.tools.tool_manager import ToolManager
@@ -31,7 +32,10 @@ class AgentRuntime:
         self.message_dispatcher = MessageDispatcher()
         self.session_manager = SessionManager(PROJECT_ROOT / SESSION_DIR_NAME, config, self.message_dispatcher)  # 管理会话历史、存储和入口绑定。
         self.hook_manager = HookManager(config)  # 管理全局 Hook 的注册与触发。
-        self.tool_manager = ToolManager(config, self.session_manager, self.hook_manager)  # 共享工具管理器，start 时注册工具并建立 MCP 连接。
+        self.session_manager.root.mkdir(parents=True, exist_ok=True)
+        db_path = self.session_manager.root / "schedules.sqlite3"
+        self.schedule_manager = ScheduleManager(self.submit, f"sqlite:///{db_path.as_posix()}")
+        self.tool_manager = ToolManager(config, self.session_manager, self.hook_manager, self.schedule_manager)  # 共享工具管理器，start 时注册工具并建立 MCP 连接。
         self.compactor = ContextCompactor(self.client, config, self.session_manager)  # 全局共享上下文压缩器。
         self.channels = ChannelManager(config, self.message_dispatcher, self.submit, self.session_manager)  # 共享配置和消息分发器，并传入提交回调。
         # 保留本进程创建的后台记忆任务，退出前显式等待并收集异常。
@@ -53,6 +57,7 @@ class AgentRuntime:
         # 通道收到输入后立即提交，先准备工具，保证请求执行时工具已就绪。
         await self.tool_manager.start()
         await self.channels.start()
+        self.schedule_manager.start()  # 等所有渠道就绪后再处理定时任务。
         logger.info("AgentRuntime 已启动：model=%s cwd=%s", self.config.model, Path.cwd().resolve())
 
     def submit(self, inbound_message: InboundMessage) -> None:
@@ -64,6 +69,7 @@ class AgentRuntime:
     async def stop(self) -> None:
         """并发中断所有活跃会话，等待请求和后台任务退出后关闭通道及共享资源。"""
         self.message_processor.closing = True
+        self.schedule_manager.stop()
 
         try:
             try:

@@ -13,7 +13,7 @@ from src.config import Config
 from src.hook.hook import HookManager
 from src.memory.memory import extract_memories, load_memories, memory_messages
 from src.session.session import Session, check_stop
-from src.session.session_manager import SessionManager
+from src.session.session_manager import SessionManager, build_input_message
 from src.tools.local_tools import Plan
 from src.tools.tool import ToolContext
 from src.tools.tool_manager import ToolManager
@@ -44,9 +44,9 @@ class TurnRunner:
         self.hook_manager = hook_manager
         self.background_tasks = background_tasks
 
-    async def _append_turn_input(self, session: Session, text: str) -> None:
+    async def _append_turn_input(self, session: Session, message: InboundMessage) -> None:
         """只根据本轮首条输入召回一次记忆，与已收到的同轮消息一起提交。"""
-        user_message = {"type": "message", "role": "user", "content": text}
+        user_message = build_input_message(message)
         # 进入工具循环前只召回一次，当前问题参与检索，召回结果和问题一起提交。
         # 开启配置才进行长期记忆检索
         relevant_memories = ""
@@ -57,14 +57,17 @@ class TurnRunner:
         self.session_manager.record_pending_inputs(session, relevant_memories)
 
     # 核心
-    async def run_turn(self, inbound_message: InboundMessage) -> None:
-        """由调用方取得会话占用并恢复工具后，先检测压缩，再落盘输入并循环执行本轮。"""
+    async def run_turn(self, inbound_message: InboundMessage) -> str:
+        """由调用方取得会话占用并恢复工具后，先检测压缩，再落盘输入并循环执行本轮。
+
+        正常结束返回最终正文，供调用方补发给尚未收到回答的创建入口。
+        """
         session = self.session_manager.get(inbound_message.session_id)
         turn_context = session.active_turn
         
         # 每次调用对应一个用户 turn，计划仅在本轮工具循环内共用，不跨 turn 保留。
         # 当前通道未提供工作目录，在 turn 入口取常驻进程的当前目录, 后面再优化
-        tool_context = ToolContext(plan=Plan(), cwd=Path.cwd().resolve())
+        tool_context = ToolContext(plan=Plan(), cwd=Path.cwd().resolve(), origin=inbound_message.origin, session_id=session.id)
         
         # ToolManager 已在启动阶段注册工具，核心循环不处理初始化任务。
         available_tools = self.tool_manager.get_schemas()
@@ -77,7 +80,7 @@ class TurnRunner:
             inbound_message=inbound_message,
         )
         # 在压缩后才加入用户输入，避免用户消息被压缩掉
-        await self._append_turn_input(session, inbound_message.input)
+        await self._append_turn_input(session, inbound_message)
         messages = session.messages
         # 固定本轮使用的模型名称，也用于持久化元信息；优先采用当前会话绑定的 model_info。
         model_name = session.model_info.name if session.model_info is not None else self.config.model
@@ -110,7 +113,7 @@ class TurnRunner:
 
             try:
                 # 发送事件
-                await self.session_manager.dispatch_items(inbound_message, response.output)
+                primary_recipient = await self.session_manager.dispatch_items(inbound_message, response.output)
             finally:
                 # 发送期间被取消也提交已接受的响应，在工具结果追加前建立用量基准。
                 self.session_manager.record_items(session, response.output, model_name=model_name)
@@ -145,3 +148,12 @@ class TurnRunner:
         # Agent 正常结束后，提取本轮快照，不受后续追加和压缩影响。
         if self.config.long_term_memory_enabled:
             self.background_tasks.append(asyncio.create_task(extract_memories(self.client, deepcopy(memory_messages(session)), self.config)))
+
+        # 仅最终响应参与通知去重，不转发工具、推理或续跑前的中间回答。
+        if primary_recipient is not None:
+            turn_context.notify_targets.discard(primary_recipient)
+        return "\n".join(
+            part.text if part.type == "output_text" else part.refusal
+            for item in response.output if item.type == "message" and item.role == "assistant"
+            for part in item.content if part.type in ("output_text", "refusal")
+        )

@@ -8,13 +8,8 @@ from typing import Any
 from aiorwlock import RWLock
 from openai.types.responses import Response
 
-from src.channels.base import InboundMessage
+from src.channels.base import InboundMessage, InputSource, ReplyTarget
 from src.models.registry import ModelInfo
-
-
-def get_owner_id(channel_id: str, reply_target: str) -> str:
-    """将通道实例和回复目标编码为唯一来源标识，后续扩展只调整此函数。"""
-    return f"{channel_id}:{reply_target}"
 
 
 class TurnType(Enum):
@@ -43,11 +38,18 @@ class TurnContext:
 
     turn_type: TurnType  # 聊天或手动压缩。
     # NORMAL时记录run_turn()， compact时记录compact()
-    task: Task[None] | None = None  
+    task: Task[str | None] | None = None
     llm_request_task: Task[Response] | None = None  # 仅主模型请求可被 steer 取消。
     pending_inputs: deque[InboundMessage] = field(default_factory=deque)  # 本轮未记录的首条输入和 steer。
-     # 首次中断时创建，结果表示收尾是否成功；两层作用，1是标记是否中断，2是判断中断操作是否已经完成
-    stop_finished: Future[bool] | None = None 
+    # 首次中断时创建，结果表示收尾是否成功；两层作用，1是标记是否中断，2是判断中断操作是否已经完成
+    stop_finished: Future[bool] | None = None
+    notify_targets: set[ReplyTarget] = field(default_factory=set)  # 本轮定时任务的额外通知入口。
+
+    def accept_input(self, message: InboundMessage) -> None:
+        """首条输入和成功并入本轮的追加输入统一登记，排队期间不登记。"""
+        self.pending_inputs.append(message)
+        if message.source == InputSource.SCHEDULED:
+            self.notify_targets.add(message.origin)
 
 
 @dataclass
@@ -62,7 +64,7 @@ class Session:
     persisted: bool = True  # 文件是否已创建；新建时显式设置为 False。
     # 尚未收到结果的工具调用；用于中断恢复，绝不自动重放工具。
     pending_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
-    owner_id: str = ""  # 当前占用来源的唯一标识，由 get_owner_id 统一生成。
+    owner: ReplyTarget | None = None  # 交互占有者，后台独占时可为空。
     expires_at: float = 0.0  # 单调时间的过期时刻；当前轮执行期间为无限大。
     pending_approval: Future[bool] | None = None  # 等待用户审核敏感工具请求
     tool_lock: RWLock = field(default_factory=RWLock)  # 同一会话内共享工具执行读写锁。

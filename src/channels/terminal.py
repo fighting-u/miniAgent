@@ -1,12 +1,13 @@
 import json
 import logging
 from dataclasses import asdict
+from typing import Callable
 from uuid import uuid4
 
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from src.channels.base import Channel, InboundMessage, InboundType, OutboundEvent, OutboundType, Submit, TextEvent
+from src.channels.base import Channel, InboundMessage, InboundType, OutboundEvent, OutboundType, ReplyTarget, Submit, TextEvent
 
 
 # 终端连接生命周期和协议错误的日志。
@@ -17,9 +18,10 @@ class TerminalChannel(Channel):
     """常驻端的 WebSocket 监听器，终端界面在另一个进程运行。"""
 
     def __init__(self, channel_id: str, submit: Submit,
-                 host: str = "127.0.0.1", port: int = 8765) -> None:
+                 host: str = "127.0.0.1", port: int = 8765, *, on_disconnect: Callable[[ReplyTarget], None]) -> None:
         """保存监听地址，连接标识仅由服务端生成。"""
         super().__init__(channel_id, submit)
+        self.on_disconnect = on_disconnect
         self.host = host
         self.port = port
         self.server: Server | None = None
@@ -66,6 +68,11 @@ class TerminalChannel(Channel):
             logger.info("终端连接已断开：%s/%s", self.channel_id, target)
         finally:
             self.connections.pop(target, None)
+            self.on_disconnect(ReplyTarget(self.channel_id, target))
+
+    def is_available(self, reply_target: str) -> bool:
+        """只允许原连接接收实时交互。"""
+        return reply_target in self.connections
 
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
         """将输出事件序列化为 JSON 后发送给对应终端连接。"""
