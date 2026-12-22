@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import base64
 import json
 import logging
@@ -12,6 +13,8 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 from functools import partial
 
+from src.channels.base import Attachment, AttachmentStatus
+from src.common.attachment import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, image_mime_type, inspect_attachment
 from src.config import Config, PROJECT_ROOT
 from src.prompt.developer import CREATE_PLAN_REMINDER, UPDATE_PLAN_REMINDER
 from src.memory.memory import load_memory
@@ -174,21 +177,16 @@ def run_read(path: str, limit: int | None = None, *, context: ToolContext) -> To
         return text_result(str(error), is_error=True)
 
 
-def image_mime_type(data: bytes) -> str:
-    """根据文件头识别支持的图片格式。"""
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
-        return "image/webp"
-    raise ValueError("无法识别图片格式，仅支持 PNG、JPEG、GIF 和 WebP")
-
-
 def run_read_images(paths: list[str], *, context: ToolContext) -> ToolResult:
-    """按传入顺序返回路径和图片，单张读取失败不影响其他图片。"""
+    """按传入顺序返回路径和图片，单张读取失败不影响其他图片。
+
+    Args:
+        paths (list[str]): 待读取的本地图片路径。
+        context (ToolContext): 提供本轮工作目录，用于解析相对路径。
+
+    Returns:
+        ToolResult: 每张图片的路径和数据或错误说明，全部失败时标记为错误。
+    """
     if not paths:
         logger.warning("批量读取图片时未提供路径")
         return text_result("图片路径列表不能为空", is_error=True)
@@ -198,6 +196,8 @@ def run_read_images(paths: list[str], *, context: ToolContext) -> ToolResult:
         try:
             data = resolve_path(path, context).read_bytes()
             mime_type = image_mime_type(data)
+            if mime_type is None:
+                raise ValueError("无法识别图片格式，仅支持 PNG、JPEG、GIF 和 WebP")
         except (OSError, ValueError) as error:
             message = f"读取图片失败：{path}：{error}"
             logger.warning(message)
@@ -209,6 +209,57 @@ def run_read_images(paths: list[str], *, context: ToolContext) -> ToolResult:
     if len(errors) == len(paths):
         return text_result("\n".join(errors), is_error=True)
     return ToolResult(blocks)
+
+
+async def run_send_file(paths: list[str], *, context: ToolContext) -> ToolResult:
+    """先检查整批文件，再按指定顺序逐个交付给本轮用户。
+
+    Args:
+        paths (list[str]): 用户需要的成品路径，支持绝对路径和相对于本轮工作目录的路径。
+        context (ToolContext): 提供工作目录和本轮绑定的发送能力，模型不能另选收件人。
+
+    Returns:
+        ToolResult: 逐个报告交付状态。校验失败时整批不发，发送中断或结果未知时停止。
+    """
+    if context.send_attachment is None:
+        logger.warning("当前轮次未开放附件发送：session=%s", context.session_id)
+        return text_result("主动任务不支持发送附件。", is_error=True)
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_FILES:
+        return text_result(f"请提供 1 至 {MAX_FILES} 个文件路径。", is_error=True)
+
+    # 审批由 tool_guard 统一完成。先确认全部文件可读，避免发出第一份才发现第二份不存在。
+    attachments: list[Attachment] = []
+    total_bytes = 0
+    for path in paths:
+        if not isinstance(path, str) or not path.strip():
+            return text_result("每个文件路径都必须是非空字符串，整批未发送。", is_error=True)
+        try:
+            attachment = await asyncio.to_thread(inspect_attachment, resolve_path(path, context))
+            total_bytes += attachment.path.stat().st_size
+            if total_bytes > MAX_TOTAL_BYTES:
+                raise ValueError(f"本批文件合计超过 {MAX_TOTAL_BYTES // 1024 ** 2} MiB")
+        except (OSError, ValueError) as error:
+            logger.warning("外发文件校验失败：session=%s error=%s", context.session_id, type(error).__name__)
+            return text_result(f"整批未发送，检查 {path} 时失败：{error}", is_error=True)
+        attachments.append(attachment)
+
+    results: list[str] = []
+    for index, attachment in enumerate(attachments):
+        try:
+            status = await context.send_attachment(attachment)
+        except asyncio.CancelledError:
+            # ToolManager 取消子任务后仍会补记其结果，并继续向外传播中断。
+            # 当前文件可能已发出，保留之前的确认记录，避免下次把整批重复发送。
+            status = AttachmentStatus.UNKNOWN
+
+        results.append(f"{status.value}：{attachment.name}")
+        if status in (AttachmentStatus.UNKNOWN, AttachmentStatus.STOPPED):
+            # 超时并不代表对端没有收到，后续文件留给用户决定是否继续发送。
+            logger.warning("附件交付停止：session=%s file=%d status=%s", context.session_id, index + 1, status.name)
+            results.extend(f"尚未尝试：{item.name}" for item in attachments[index + 1:])
+            return text_result("\n".join(results), is_error=True)
+
+    return text_result("\n".join(results))
 
 
 def run_write(path: str, content: str, *, context: ToolContext) -> ToolResult:
@@ -389,7 +440,15 @@ def run_load_skill(name: str) -> ToolResult:
 
 
 def register_local_tools(registry: "ToolManager", config: Config) -> None:
-    """集中注册本地工具，并绑定各工具需要的运行时配置。"""
+    """集中注册本地工具，并绑定各工具需要的运行时配置。
+
+    Args:
+        registry (ToolManager): 各会话共用的工具注册表。
+        config (Config): 后端启动时加载的配置，不包含本轮回复目标。
+
+    Returns:
+        None: 注册表只保存工具定义，本轮上下文由调用方执行时传入。
+    """
     # 提供给模型的工具定义；parameters 使用 JSON Schema 描述模型可传入的参数。
     registry.register_local_tool(
         name="powershell",
@@ -433,6 +492,31 @@ def register_local_tools(registry: "ToolManager", config: Config) -> None:
             "required": ["paths"],
             "additionalProperties": False,
         },
+        uses_context=True,
+    )
+
+    registry.register_local_tool(
+        name="send_file",
+        func=run_send_file,
+        supports_parallel=False,
+        description=(
+            "向本轮用户发送已核对的本地图片或文件，终端仅展示路径。仅用于用户要求交付的文件。"
+            "生成和检查完成后再单独调用，未确认时不要自动重发。"
+            f"每个文件最多 {MAX_FILE_BYTES // 1024 ** 2} MiB，每批合计最多 {MAX_TOTAL_BYTES // 1024 ** 2} MiB。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array", "items": {"type": "string", "minLength": 1},
+                    "minItems": 1, "maxItems": MAX_FILES,
+                    "description": "按交付顺序列出文件的绝对路径或相对于本轮工作目录的路径。",
+                },
+            },
+            "required": ["paths"],
+            "additionalProperties": False,
+        },
+        strict=False,
         uses_context=True,
     )
 

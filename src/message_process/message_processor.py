@@ -502,7 +502,15 @@ class MessageProcessor:
                 return
 
     async def _accept_busy_input(self, message: InboundMessage, session: Session) -> bool:
-        """忙碌会话沿用已有消费者。只有成功登记的普通输入可以接管后台交互。"""
+        """忙碌会话沿用已有消费者。只有成功登记的普通输入可以接管后台交互。
+
+        Args:
+            message (InboundMessage): 新到的消息，文字和附件始终一起追加或排队。
+            session (Session): 正在执行任务的目标会话。
+
+        Returns:
+            bool: 入队成功时由队列负责结束请求，其他情况由入口发送 DONE。
+        """
         automatic = message.source == InputSource.AUTOMATIC
         turn = session.active_turn
         if not automatic:
@@ -515,7 +523,7 @@ class MessageProcessor:
 
             # 目前设计是等待审批期间仍然允许追加消息，只有 yes 和 no 被视为审批答复。
             approval = session.pending_approval
-            if approval is not None and message.input in {"yes", "no"}:
+            if approval is not None and not message.attachments and message.input in {"yes", "no"}:
                 if (session.owner == message.origin and self.session_manager.can_interact(message.origin, session.id)
                         and turn.stop_finished is None and not approval.done()):
                     approval.set_result(message.input == "yes")
@@ -613,7 +621,14 @@ class MessageProcessor:
             self.session_manager.release_session_lock(session)
 
     async def process_message(self, inbound_message: InboundMessage) -> bool:
-        """先分发命令，再处理聊天与审批。命令和入队请求自行结束，其余请求在此发送 DONE。"""
+        """先分发命令，再处理聊天与审批。命令和入队请求自行结束，其余请求在此发送 DONE。
+
+        Args:
+            inbound_message (InboundMessage): 渠道提交的完整输入，允许只有附件。
+
+        Returns:
+            bool: 消息已处理返回 True，服务关闭或处理发生异常时返回 False。
+        """
         # 已由命令或队列接手回执时，入口不再重复发送
         #  todo: 比较奇怪，后面再优化
         done_managed = False 
@@ -631,12 +646,14 @@ class MessageProcessor:
                     await self._history(inbound_message)
                 case InboundType.LIST_SESSIONS:
                     await self._list_sessions(inbound_message)
-                case InboundType.CHAT if inbound_message.input:
+                case InboundType.CHAT if inbound_message.input or inbound_message.attachments:
                     if inbound_message.source == InputSource.USER:
                         # 命令和普通聊天共用入口选择，主动任务 new 的空 ID 不参与绑定查询。
                         if inbound_message.channel_id not in self.session_manager.terminal_ids:
                             inbound_message.session_id = self.session_manager.bindings.get(inbound_message.origin, "")
-                        done_managed = await self._try_command(inbound_message)
+                        # 附件说明属于聊天正文，即便内容恰好为 /delete 也不执行命令。
+                        if not inbound_message.attachments:
+                            done_managed = await self._try_command(inbound_message)
                     if not done_managed:
                         done_managed = await self._chat(inbound_message)
             return True

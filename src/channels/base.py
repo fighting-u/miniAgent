@@ -1,7 +1,8 @@
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 class InboundType(str, Enum):
     """区分用户输入文本和客户端主动查询。"""
 
-    CHAT = "chat"  # 用户输入文本（普通问题、斜杠命令或审批答复）。
+    CHAT = "chat"  # 用户输入（普通问题、附件、斜杠命令或审批答复）。
     GET_HISTORY = "get_history"  # 查询指定会话的历史快照。
     LIST_SESSIONS = "list_sessions"  # 查询可选择的会话列表。
 
@@ -32,6 +33,24 @@ class InputSource(str, Enum):
     AUTOMATIC = "automatic"  # 定时计划和事件订阅触发的主动请求。
 
 
+@dataclass(frozen=True)
+class Attachment:
+    """渠道和工具共用的本地文件引用，不携带平台下载地址或鉴权信息。"""
+
+    path: Path  # 文件的绝对路径，供模型和工具重新读取。
+    name: str  # 展示给用户的文件名。
+    mime_type: str  # 图片按文件内容确认，其他文件按扩展名分类。
+
+    @property
+    def is_image(self) -> bool:
+        """判断该附件能否作为图片交给模型和渠道。
+
+        Returns:
+            bool: 仅经过内容检查的图片使用 image/* 类型。
+        """
+        return self.mime_type.startswith("image/")
+
+
 @dataclass
 class InboundMessage:
     """通道转换后的统一输入，回复地址由接收通道绑定。"""
@@ -43,6 +62,7 @@ class InboundMessage:
     input: str  # 普通问题或斜杠命令。
     type: InboundType  # 请求目的；历史和列表查询不使用 input。
     source: InputSource = InputSource.USER
+    attachments: list[Attachment] = field(default_factory=list)  # 按本条消息中的顺序保存。
 
     @property
     def origin(self) -> ReplyTarget:
@@ -57,8 +77,14 @@ class InboundMessage:
         消息排队等候中：
         1. 帮我分析代码
         2. [主动任务] 提醒我开会
+
+        Returns:
+            str: 纯附件也显示文件名，不展示本地目录或图片编码。
         """
-        return f"[主动任务] {self.input}" if self.source == InputSource.AUTOMATIC else self.input
+        if self.source == InputSource.AUTOMATIC:
+            return f"[主动任务] {self.input}"
+        labels = [f"[附件] {item.name}" for item in self.attachments]
+        return " ".join([self.input, *labels]).strip()
 
 
 # todo: 后期优化
@@ -70,6 +96,7 @@ class OutboundType(str, Enum):
     SESSIONS = "sessions"  # 会话列表。
     SESSION_CREATED = "session_created"  # 首次聊天创建会话，只回传 ID。
     ITEMS = "items"  # 供渠道展示的模型输出、工具结果等消息项。
+    ATTACHMENT = "attachment"  # 工具明确交付的单个文件，按文件确认发送结果。
     STATUS = "status"  # 状态提示。
     QUEUE_RETURNED = "queue_returned"  # 中断时退回尚未执行的消息。
     ERROR = "error"  # 错误提示。
@@ -92,6 +119,23 @@ class TextEvent(OutboundEvent):
     """STATUS / ERROR / REQUEST_APPROVAL / USAGE_SUMMARY：只携带展示文本。"""
 
     text: str  # 展示给用户的文本。
+
+
+class AttachmentStatus(Enum):
+    """一次附件交付的结果，工具据此决定是否继续发送后续文件。"""
+
+    SENT = "已发送"
+    DISPLAYED = "已向终端展示路径"
+    UNKNOWN = "发送结果未确认"
+    STOPPED = "已中断，尚未尝试"
+
+
+@dataclass(kw_only=True)
+class AttachmentEvent(OutboundEvent):
+    """一次只发送一个文件，便于批量交付时准确记录失败位置。"""
+
+    type: OutboundType = OutboundType.ATTACHMENT
+    attachment: Attachment
 
 
 @dataclass(kw_only=True)
@@ -161,7 +205,15 @@ class Channel(ABC):
 
     @abstractmethod
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
-        """向本通道内的指定目标发送事件。"""
+        """向本通道内的指定目标发送事件。
+
+        Args:
+            reply_target (str): 通道内部的连接或聊天目标。
+            event (OutboundEvent): 待发送的事件。附件不支持或未获确认时必须抛出异常。
+
+        Returns:
+            None: 附件仅在渠道确认交付后返回，分发器据此判断是否继续发送。
+        """
 
     @abstractmethod
     async def stop(self) -> None:

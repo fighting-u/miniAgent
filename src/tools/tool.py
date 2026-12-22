@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from src.channels.base import ReplyTarget
+from src.channels.base import Attachment, AttachmentStatus, ReplyTarget
 
 if TYPE_CHECKING:
     from src.tools.local_tools import Plan
@@ -18,6 +18,8 @@ class ToolContext:
     cwd: Path  # 当前 turn 的工作目录
     origin: ReplyTarget  # 本轮首条请求入口，接管和追加不修改。
     session_id: str  # 本轮实际执行会话，决定定时任务和事件订阅的管理范围。
+    # 只允许向发起本轮的用户交付附件，主动任务不绑定发送能力。
+    send_attachment: Callable[[Attachment], Awaitable[AttachmentStatus]] | None = None
 
 
 @dataclass

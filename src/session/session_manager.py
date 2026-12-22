@@ -8,12 +8,18 @@ from typing import Any
 
 from uuid6 import uuid7
 
-from src.prompt.developer import AUTOMATIC_INPUT_PREFIX, MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT
-from src.channels.base import InboundMessage, InputSource, ItemsEvent, MessageDispatcher, OutboundEvent, ReplyTarget, SessionEntry
-from src.common.common import extract_total_tokens, to_openai_tool_output
+from src.channels.base import (
+    Attachment, AttachmentEvent, AttachmentStatus, InboundMessage, InputSource, ItemsEvent, MessageDispatcher,
+    OutboundEvent, ReplyTarget, SessionEntry,
+)
+from src.common.attachment import OUTGOING_DIR, encode_attachment
+from src.common.common import extract_total_tokens, input_image, to_openai_tool_output
 from src.config import PROJECT_ROOT, Config
 from src.memory.memory import memory_catalog
 from src.models.registry import get_model_info
+from src.prompt.developer import (
+    ATTACHMENT_PREFIX, AUTOMATIC_INPUT_PREFIX, MEMORY_CATALOG_PROMPT, RECALLED_MEMORY_PROMPT, SESSION_PROMPT,
+)
 from src.session import storage
 from src.session.session import Session
 from src.tools.skill import SKILLS_DIR_NAME, SkillLoader
@@ -28,11 +34,43 @@ def serializable(item: Any) -> Any:
     return item.model_dump(mode="json", by_alias=True, exclude_none=True) if hasattr(item, "model_dump") else item
 
 
-def build_input_message(message: InboundMessage) -> dict[str, str]:
-    """按每条输入的来源决定角色，正常落盘、记忆召回和中断补记共用。"""
+def build_input_message(message: InboundMessage) -> dict[str, Any]:
+    """按来源构造模型输入，首条输入、同轮追加和中断补记共用此入口。
+
+    Args:
+        message (InboundMessage): 已经准备好本地附件的完整输入。
+
+    Returns:
+        dict[str, Any]: 纯文本沿用原有字符串，附件按收到的顺序组成图文内容块。
+    """
     if message.source == InputSource.AUTOMATIC:
         return {"type": "message", "role": "developer", "content": AUTOMATIC_INPUT_PREFIX + message.input}
-    return {"type": "message", "role": "user", "content": message.input}
+    if not message.attachments:
+        return {"type": "message", "role": "user", "content": message.input}
+
+    blocks: list[dict[str, str]] = []
+    if message.input:
+        blocks.append({"type": "input_text", "text": message.input})
+
+    for attachment in message.attachments:
+        # 路径单独成块，文档按需交给工具读取，压缩去掉图片后也能找到原件。
+        image_block = None
+        try:
+            if attachment.is_image:
+                image_block = input_image(attachment.mime_type, encode_attachment(attachment))
+            elif not attachment.path.is_file():
+                raise FileNotFoundError(attachment.name)
+            label = f"{ATTACHMENT_PREFIX}{attachment.name} | {attachment.path}"
+        except (OSError, ValueError) as error:
+            # 排队期间可能已被用户移走，保留其余材料，避免中断补记再次失败。
+            logger.warning("记录输入时附件不可读：request=%s error=%s", message.request_id, type(error).__name__)
+            label = f"{ATTACHMENT_PREFIX}{attachment.name} 不可读，请用户补发。"
+
+        blocks.append({"type": "input_text", "text": label})
+        if image_block is not None:
+            blocks.append(image_block)
+
+    return {"type": "message", "role": "user", "content": blocks}
 
 
 class SessionManager:
@@ -76,23 +114,40 @@ class SessionManager:
         logger.info("已加载会话：%s", session.id)
         return session
 
-    def _developer_messages(self) -> list[dict[str, str]]:
-        """为新会话或压缩后的历史生成当前环境、技能和可选的记忆目录快照。"""
+    def _developer_messages(self, session_id: str) -> list[dict[str, str]]:
+        """为新会话或压缩后的历史生成当前环境、技能和可选的记忆目录快照。
+
+        Args:
+            session_id (str): 当前会话标识，仅用于确定产物的建议存放位置。
+
+        Returns:
+            list[dict[str, str]]: 放在会话开头的 developer 消息。
+        """
         cwd = Path.cwd().resolve()
         allowed_dirs = "、".join(str(path) for path in dict.fromkeys((cwd, *self.config.allowed_dirs)))
-        content = SESSION_PROMPT.format(cwd=cwd, allowed_dirs=allowed_dirs, skills=SkillLoader(PROJECT_ROOT / SKILLS_DIR_NAME).catalog())
+        content = SESSION_PROMPT.format(
+            cwd=cwd, allowed_dirs=allowed_dirs, outgoing_dir=OUTGOING_DIR / session_id,
+            skills=SkillLoader(PROJECT_ROOT / SKILLS_DIR_NAME).catalog(),
+        )
         messages = [{"type": "message", "role": "developer", "content": content}]
         if self.config.long_term_memory_enabled:
             messages.append({"type": "message", "role": "developer", "content": MEMORY_CATALOG_PROMPT.format(catalog=memory_catalog())})
         return messages
 
     def get_or_create(self, session_id: str) -> Session:
-        """普通对话按 ID 获取或懒创建会话，空 ID 时先生成标识。"""
+        """普通对话按 ID 获取或懒创建会话，空 ID 时先生成标识。
+
+        Args:
+            session_id (str): 入口选择的会话标识，首次聊天可以为空。
+
+        Returns:
+            Session: 已有会话或包含当前环境、产物目录和技能说明的新会话。
+        """
         session_id = session_id or self.new_session_id()
         session = self.get(session_id)
         if session is None:
             session = storage.create(self.root, session_id)
-            session.messages.extend(self._developer_messages())
+            session.messages.extend(self._developer_messages(session.id))
             session.model_info = self.default_model_info
             self.sessions[session.id] = session
             logger.info("首次输入已准备会话：%s", session.id)
@@ -305,6 +360,30 @@ class SessionManager:
         event.session_id = session.id
         return target if await self.message_dispatcher.push(target, event) else None
 
+    async def send_attachment(
+        self, session: Session, request: InboundMessage, attachment: Attachment,
+    ) -> AttachmentStatus:
+        """向发起本轮的用户交付一个文件，沿用本轮的事件分发路径。
+
+        Args:
+            session (Session): 当前会话，用于检查两次发送之间是否收到中断。
+            request (InboundMessage): 本轮首条用户请求，追加消息和审批答复不会改变回复目标。
+            attachment (Attachment): 已通过外发检查的本地附件。
+
+        Returns:
+            AttachmentStatus: 区分实际发送、终端展示、投递未确认以及中断未发送。
+        """
+        # /stop 会先设置标记，再给执行中的工具留出收尾时间。此时不再启动下一次上传。
+        if session.active_turn.stop_finished is not None:
+            return AttachmentStatus.STOPPED
+
+        target = await self.send_turn_event(session, request, AttachmentEvent(attachment=attachment))
+        if target is None:
+            return AttachmentStatus.UNKNOWN
+        if target.channel_id in self.terminal_ids:
+            return AttachmentStatus.DISPLAYED
+        return AttachmentStatus.SENT
+
     async def dispatch_items(
         self, inbound_message: InboundMessage, items: list[Any], *, output_preview: str | None = None,
     ) -> ReplyTarget | None:
@@ -325,9 +404,18 @@ class SessionManager:
             session.token_usage.covered_items = len(session.messages)
 
     def install_compacted(self, session: Session, replacement: list[dict[str, Any]], summary_tokens: int | None) -> None:
-        """先向 JSONL 提交 compacted 检查点，落盘成功后原地替换内存历史并清空旧主基准。"""
+        """先向 JSONL 提交 compacted 检查点，落盘成功后原地替换内存历史并清空旧主基准。
+
+        Args:
+            session (Session): 当前会话，继续沿用原有的交付目录。
+            replacement (list[dict[str, Any]]): 压缩保留的用户消息和交接摘要。
+            summary_tokens (int | None): 服务端上报的摘要用量，未上报时为空。
+
+        Returns:
+            None: 历史替换成功后更新摘要位置和用量统计。
+        """
         new_total = session.token_usage.total_reported_tokens + (summary_tokens or 0)
-        replacement = [*self._developer_messages(), *replacement]
+        replacement = [*self._developer_messages(session.id), *replacement]
         storage.append_compacted(session, replacement, summary_tokens=summary_tokens, total_reported_tokens=new_total)
         session.messages[:] = replacement
         session.summary_index = len(replacement) - 1

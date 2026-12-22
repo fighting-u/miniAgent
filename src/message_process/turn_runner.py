@@ -1,19 +1,20 @@
 import asyncio
 import logging
 from copy import deepcopy
+from functools import partial
 from pathlib import Path
 
 from openai import AsyncOpenAI
 
 from src.prompt.developer import SYSTEM_PROMPT
-from src.channels.base import InboundMessage
+from src.channels.base import InboundMessage, InputSource
 from src.common.common import log_llm_usage
 from src.compact.compactor import ContextCompactor
 from src.config import Config
 from src.hook.hook import HookManager
 from src.memory.memory import extract_memories, load_memories, memory_messages
 from src.session.session import Session, check_stop
-from src.session.session_manager import SessionManager, build_input_message
+from src.session.session_manager import SessionManager
 from src.tools.local_tools import Plan
 from src.tools.tool import ToolContext
 from src.tools.tool_manager import ToolManager
@@ -45,13 +46,21 @@ class TurnRunner:
         self.background_tasks = background_tasks
 
     async def _append_turn_input(self, session: Session, message: InboundMessage) -> None:
-        """只根据本轮首条输入召回一次记忆，与已收到的同轮消息一起提交。"""
-        user_message = build_input_message(message)
+        """只根据本轮首条输入召回一次记忆，与已收到的同轮消息一起提交。
+
+        Args:
+            session (Session): 持有本轮待记录输入的会话。
+            message (InboundMessage): 本轮首条消息，记忆检索只需要正文。
+
+        Returns:
+            None: 图片和文档说明统一在记录输入时构造一次。
+        """
         # 进入工具循环前只召回一次，当前问题参与检索，召回结果和问题一起提交。
         # 开启配置才进行长期记忆检索
         relevant_memories = ""
-        if self.config.long_term_memory_enabled:
+        if self.config.long_term_memory_enabled and message.input:
             check_stop(session)  # 03：召回前检查，原始用户输入由中断方补记。
+            user_message = {"role": "user", "content": message.input}
             relevant_memories = await load_memories(self.client, [*memory_messages(session), user_message], self.config)
             check_stop(session)  # 04：丢弃中断后返回的召回结果。
         self.session_manager.record_pending_inputs(session, relevant_memories)
@@ -60,14 +69,23 @@ class TurnRunner:
     async def run_turn(self, inbound_message: InboundMessage) -> str:
         """由调用方取得会话占用并恢复工具后，先检测压缩，再落盘输入并循环执行本轮。
 
-        正常结束返回最终正文，供调用方补发给尚未收到回答的创建入口。
+        Args:
+            inbound_message (InboundMessage): 本轮首条请求，固定工具的来源和回复目标。
+
+        Returns:
+            str: 正常结束时的最终正文，供调用方补发给尚未收到回答的创建入口。
         """
         session = self.session_manager.get(inbound_message.session_id)
         turn_context = session.active_turn
         
         # 每次调用对应一个用户 turn，计划仅在本轮工具循环内共用，不跨 turn 保留。
         # 当前通道未提供工作目录，在 turn 入口取常驻进程的当前目录, 后面再优化
-        tool_context = ToolContext(plan=Plan(), cwd=Path.cwd().resolve(), origin=inbound_message.origin, session_id=session.id)
+        tool_context = ToolContext(
+            plan=Plan(), cwd=Path.cwd().resolve(), origin=inbound_message.origin, session_id=session.id,
+        )
+        # 主动任务可能临时由其他入口接管，不能把文件发给当前接管者。
+        if inbound_message.source == InputSource.USER:
+            tool_context.send_attachment = partial(self.session_manager.send_attachment, session, inbound_message)
         
         # ToolManager 已在启动阶段注册工具，核心循环不处理初始化任务。
         available_tools = self.tool_manager.get_schemas()

@@ -30,8 +30,29 @@ def extract_total_tokens(usage: Any) -> int | None:
     return None
 
 
+def input_image(mime_type: str, data: str) -> dict[str, str]:
+    """为用户图片和工具图片构造相同的 Responses 输入块。
+
+    Args:
+        mime_type (str): 根据图片内容识别出的媒体类型。
+        data (str): 不含 Data URL 前缀的 Base64 字符串。
+
+    Returns:
+        dict[str, str]: 可直接追加到消息内容列表的图片块。
+    """
+    return {"type": "input_image", "image_url": f"data:{mime_type};base64,{data}"}
+
+
 def to_openai_tool_output(call_id: str, result: ToolResult) -> dict[str, Any]:
-    """把自定义的统一工具结果规范转换为 Responses api格式的工具输出。"""
+    """把自定义的统一工具结果规范转换为 Responses API 格式的工具输出。
+
+    Args:
+        call_id (str): 模型发起工具调用时给出的标识。
+        result (ToolResult): 工具返回的文本或图文内容。
+
+    Returns:
+        dict[str, Any]: 与原始调用配对的工具结果，保留内容顺序。
+    """
     output: str | list[dict[str, str]]
     if result.is_error:
         reason = next(block.text for block in result.content if isinstance(block, TextContent))
@@ -46,7 +67,7 @@ def to_openai_tool_output(call_id: str, result: ToolResult) -> dict[str, Any]:
             if isinstance(block, TextContent):
                 output.append({"type": "input_text", "text": block.text})
             else:
-                output.append({"type": "input_image", "image_url": f"data:{block.mime_type};base64,{block.data}"})
+                output.append(input_image(block.mime_type, block.data))
     return {"type": "function_call_output", "call_id": call_id, "output": output}
 
 

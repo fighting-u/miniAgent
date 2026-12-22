@@ -11,7 +11,7 @@ from openai import APIStatusError
 from src.channels.base import InboundMessage, OutboundType, TextEvent
 from src.common.common import extract_total_tokens, log_llm_usage, truncate_middle_to_budget
 from src.prompt.compact import *
-from src.prompt.developer import SYSTEM_PROMPT
+from src.prompt.developer import ATTACHMENT_PREFIX, SYSTEM_PROMPT
 from src.compact.estimator import estimate_context, estimate_text
 from src.models.registry import ModelInfo
 from src.session.session import check_stop
@@ -118,7 +118,16 @@ def _extract_user_message(item: Any) -> tuple[str, dict[str, Any]] | None:
 
 
 def retain_user_messages(original: Sequence[Any], summary_index: int | None, budget_tokens: int) -> list[dict[str, Any]]:
-    """从原历史末尾向前按预算选取真实用户消息，排除旧摘要并恢复时间顺序。"""
+    """从原历史末尾向前按预算选取真实用户消息，排除旧摘要并恢复时间顺序。
+
+    Args:
+        original (Sequence[Any]): 压缩前的会话历史。
+        summary_index (int | None): 旧摘要所在位置，首次压缩时为空。
+        budget_tokens (int): 为用户原话和附件引用预留的文本预算。
+
+    Returns:
+        list[dict[str, Any]]: 去除图片数据后的用户消息，完整保留的消息仍带本地附件路径。
+    """
     kept: list[dict[str, Any]] = []
     remaining = budget_tokens
     for index in range(len(original) - 1, -1, -1):
@@ -135,6 +144,14 @@ def retain_user_messages(original: Sequence[Any], summary_index: int | None, bud
             if remaining <= 0:
                 break
         else:
+            # 最旧一条放不下时只截断正文。截断的路径既无法重读，也不能混进长期记忆。
+            if isinstance(preserved["content"], list):
+                text = "\n".join(
+                    block["text"] for block in preserved["content"]
+                    if not block["text"].startswith(ATTACHMENT_PREFIX)
+                )
+                if not text:
+                    break
             truncated = truncate_middle_to_budget(text, remaining)
             if truncated is not None:
                 kept.append({"type": "message", "role": "user", "content": truncated})

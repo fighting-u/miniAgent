@@ -8,6 +8,8 @@ __pycache__/
 .transcripts/
 logs/
 sessions/
+# 用户提供的附件和本地生成的交付文件由用户自行保留、清理。
+/attachments/
 
 docs/记录.md
 docs/imgs/记录/*

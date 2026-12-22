@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -8,9 +9,10 @@ from typing import Any
 from websockets.asyncio.client import connect
 
 from src.channels.base import (
-    Channel, InboundMessage, InboundType, ItemsEvent, OutboundEvent, OutboundType, QueueReturnedEvent, SessionEvent, SessionListEvent,
-    Submit, TextEvent,
+    Attachment, AttachmentEvent, Channel, InboundMessage, InboundType, ItemsEvent, OutboundEvent, OutboundType,
+    QueueReturnedEvent, SessionEvent, SessionListEvent, Submit, TextEvent,
 )
+from src.channels.qq_media import QQAttachmentError, download_attachments, response_field, upload_attachment
 
 
 # QQ 鉴权、网关生命周期和私聊消息转换的诊断日志；不记录凭据和请求头。
@@ -63,7 +65,19 @@ class QQChannel(Channel):
     def __init__(self, channel_id: str, submit: Submit,
                  app_id: str = "", secret: str = "",
                  is_sandbox: bool = False, startup_timeout: float = 45) -> None:
-        """接收 Config 已解析的凭据；SDK 负责鉴权与 REST，通道管理网关任务。"""
+        """接收 Config 已解析的凭据，SDK 负责鉴权与 REST，通道管理网关和收件任务。
+
+        Args:
+            channel_id (str): QQ 通道实例标识。
+            submit (Submit): 文件准备好后同步提交给后端的回调。
+            app_id (str): QQ 应用 ID。
+            secret (str): QQ 应用密钥。
+            is_sandbox (bool): 是否使用沙箱环境。
+            startup_timeout (float): 等待网关首次就绪的秒数。
+
+        Returns:
+            None。连接由 start 方法启动。
+        """
         super().__init__(channel_id, submit)
         self.app_id = app_id
         self.secret = secret
@@ -77,6 +91,10 @@ class QQChannel(Channel):
         self.heartbeat_ack = asyncio.Event()  # 最近一次心跳确认，供连接测试验证。
         self.connected = False  # 当前网关是否完成鉴权。
         self.replies: dict[str, QQReply] = {}  # 请求关联原始 QQ 消息，done 后释放。
+
+        # 仅在有待下载的附件时保留该好友的收件队列，后续文字按原顺序跟进。
+        self.inboxes: dict[str, deque[tuple[InboundMessage, list[dict[str, Any]]]]] = {}
+        self.downloads: set[asyncio.Task[None]] = set()  # 停止网关后统一取消并等待。
 
         # 主动事件没有用户请求 ID，同一会话串行执行，只暂存尚未收齐的工具批次。
         self.push_calls: dict[tuple[str, str], list[QQToolCall]] = {}
@@ -210,22 +228,92 @@ class QQChannel(Channel):
         logger.warning("QQ 网关连接已关闭：%s", self.channel_id)
 
     async def _receive(self, data: dict[str, Any]) -> None:
-        """将好友文本直接提交，网关继续接收后续消息。"""
+        """登记好友消息，网关继续接收后续消息和心跳确认。
+
+        Args:
+            data (dict[str, Any]): QQ 网关 C2C_MESSAGE_CREATE 事件的原始消息体。
+
+        Returns:
+            None。无积压的纯文本直接提交，其他消息交给该好友的收件任务。
+        """
         target = data.get("author", {}).get("user_openid")
         msg_id = data.get("id")
-        text = data.get("content", "")
-        if not target or not msg_id or not text.strip():
-            logger.info("忽略非文本或不完整的 QQ 私聊消息：%s", self.channel_id)
+        text = data.get("content") or ""
+        files = data.get("attachments") or []
+        if not target or not msg_id or not (text.strip() or files):
+            logger.info("忽略空白或不完整的 QQ 私聊消息：%s", self.channel_id)
             return
         request_id = f"{self.channel_id}:{msg_id}"
-        # 后端按通道实例和用户 openid 查找绑定，QQ 不缓存会话 ID。
-        inbound_message = InboundMessage(request_id, self.channel_id, target, "", text, InboundType.CHAT)
         if request_id in self.replies:
             logger.info("忽略正在处理的重复 QQ 消息：%s", request_id)
             return
-        reply = QQReply(target, msg_id)
-        self.replies[request_id] = reply
-        self.submit(inbound_message)
+
+        # 后端按通道实例和用户 openid 查找绑定，QQ 不缓存会话 ID。
+        message = InboundMessage(request_id, self.channel_id, target, "", text, InboundType.CHAT)
+        self.replies[request_id] = QQReply(target, msg_id)
+        if target in self.inboxes:
+            self.inboxes[target].append((message, files))
+        elif files:
+            self.inboxes[target] = deque([(message, files)])
+            task = asyncio.create_task(self._drain_inbox(target), name=f"qq-inbox-{self.channel_id}")
+            self.downloads.add(task)
+            task.add_done_callback(self.downloads.discard)
+        else:
+            self.submit(message)
+
+    async def _drain_inbox(self, target: str) -> None:
+        """串行准备同一好友的输入，下载失败的消息不提交，后续输入继续处理。
+
+        Args:
+            target (str): 需要按接收顺序提交消息的 QQ 好友 openid。
+
+        Returns:
+            None。只等单条消息的附件准备完成，不等待 Agent 运行结束。
+        """
+        queue = self.inboxes[target]
+        try:
+            while queue:
+                message, files = queue.popleft()
+                try:
+                    if files:
+                        message.attachments = await download_attachments(files)
+                    self.submit(message)
+                except Exception as error:
+                    # 尚未提交的请求不会收到 DONE，必须在这里释放回复记录。
+                    reply = self.replies.pop(message.request_id)
+                    logger.warning("QQ 消息准备失败：request=%s error=%s", message.request_id, type(error).__name__)
+                    reason = str(error) if isinstance(error, QQAttachmentError) else "消息接收失败"
+                    try:
+                        await self._send_text(reply, f"{reason}。本条消息未提交，请重新发送完整内容。")
+                    except Exception as send_error:
+                        logger.warning("QQ 接收失败提示未送达：request=%s error=%s",
+                                       message.request_id, type(send_error).__name__)
+        finally:
+            self.inboxes.pop(target, None)
+
+    async def _send_attachment(self, reply: QQReply, attachment: Attachment) -> None:
+        """等待上传成功后被动回复媒体，与审批和文字共用原始消息的回复序号。
+
+        Args:
+            reply (QQReply): 已核对目标用户的原始请求回复凭据。
+            attachment (Attachment): 工具明确选定的本地图片或普通文件。
+
+        Returns:
+            None。仅收到 QQ 消息 ID 后正常返回，失败或结果未知时抛出异常。
+        """
+        stage = "上传"
+        try:
+            file_info = await upload_attachment(self.http, reply.target, attachment)
+            stage = "发送"
+            reply.seq += 1
+            result = await self.api.post_c2c_message(
+                openid=reply.target, msg_type=7, media={"file_info": file_info},
+                msg_id=reply.msg_id, msg_seq=reply.seq,
+            )
+            response_field(result, "id")
+        except Exception as error:
+            # 分发器会记录异常，避免把带临时凭据的原始响应写入日志。
+            raise RuntimeError(f"QQ 附件{stage}结果未确认（{type(error).__name__}）") from None
 
     async def _send_text(self, reply: QQReply, text: str) -> None:
         """主动发送不携带回复凭据，被动回复递增同一原始消息的发送序号。"""
@@ -258,13 +346,23 @@ class QQChannel(Channel):
             raise RuntimeError("QQ 主动发送未返回结果，可能请求超时")
 
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
-        """普通回复保留请求缓存，主动事件即时投递且不改变当前会话。"""
+        """普通回复保留请求缓存，主动事件即时投递且不改变当前会话。
+
+        Args:
+            reply_target (str): 分发器选择的 QQ 好友 openid。
+            event (OutboundEvent): 当前请求的回复事件或主动通知。
+
+        Returns:
+            None。附件只允许回复原请求，未获发送确认时向分发器报告异常。
+        """
         key = (reply_target, event.session_id)
         if event.request_id:
             reply = self.replies[event.request_id]
             if reply.target != reply_target:
                 raise ValueError("QQ 回复目标与原始消息不匹配")
         else:
+            if isinstance(event, AttachmentEvent):
+                raise ValueError("QQ 附件必须关联用户的原始请求")
             reply = QQReply(reply_target, "")
             if isinstance(event, TextEvent):
                 await self._send_text(reply, event.text)
@@ -276,6 +374,8 @@ class QQChannel(Channel):
             if any(item.get("type") == "function_call_output" for item in event.items):
                 reply.calls = previous
         match event:
+            case AttachmentEvent():
+                await self._send_attachment(reply, event.attachment)
             case ItemsEvent():
                 for item in event.items:
                     # todo: 中间内容也发送，但是和最后回答累积为一起发送？感觉不合理
@@ -332,13 +432,22 @@ class QQChannel(Channel):
                     self.replies.pop(event.request_id, None)
 
     async def stop(self) -> None:
-        """取消并等待网关与心跳，关闭 SDK HTTP 连接。"""
+        """取消并等待网关、心跳和收件任务，再关闭 SDK HTTP 连接。
+
+        Returns:
+            None。释放未提交消息的临时状态，保留已保存的附件。
+        """
         if self.task is not None:
             self.task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await self.task
             self.task = None
         self.connected = False
+        for task in self.downloads:
+            task.cancel()
+        await asyncio.gather(*self.downloads, return_exceptions=True)
+        self.downloads.clear()
+        self.inboxes.clear()
         self.replies.clear()
         self.push_calls.clear()
         if self.http is not None:

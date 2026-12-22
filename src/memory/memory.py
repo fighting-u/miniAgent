@@ -9,7 +9,7 @@ import yaml
 from openai import AsyncOpenAI
 
 from src.common.common import log_llm_usage
-from src.prompt.developer import automatic_input_text
+from src.prompt.developer import ATTACHMENT_PREFIX, automatic_input_text
 from src.prompt.memory import EXTRACT_INSTRUCTIONS, EXTRACT_PROMPT, RECALL_INSTRUCTIONS, RECALL_PROMPT
 from src.tools.tool import ToolResult, text_result
 from src.config import Config, PROJECT_ROOT
@@ -58,7 +58,14 @@ def memory_messages(session: Session) -> list[Any]:
 
 
 def message_text(message: Any) -> str:
-    """从字典消息或 OpenAI 响应对象中提取可读文本。"""
+    """为记忆召回和提取保留正文，忽略图片和系统生成的附件说明。
+
+    Args:
+        message (Any): 历史消息字典或模型返回的响应对象。
+
+    Returns:
+        str: 可参与记忆处理的文本，纯附件消息返回空字符串。
+    """
     content = message.get("content", "") if isinstance(message, dict) else getattr(message, "content", "")
     if isinstance(content, str):
         return content
@@ -69,6 +76,8 @@ def message_text(message: Any) -> str:
     for block in content:
         if isinstance(block, dict):
             text = block.get("text") or block.get("content")
+            if block.get("type") == "input_text" and isinstance(text, str) and text.startswith(ATTACHMENT_PREFIX):
+                continue
         else:
             text = getattr(block, "text", None)
         if text:

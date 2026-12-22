@@ -15,14 +15,15 @@ logger = logging.getLogger(__name__)
 
 
 # 第一重闸门的 PowerShell 高危命令关键词组，同组关键词全部命中时直接拒绝执行。
-DENY_LIST = [
+DENY_LIST: list[tuple[str, ...]] = [
     ("format-volume",),
     ("clear-disk",),
     ("initialize-disk",),
     ("stop-computer",),
     ("restart-computer",),
-    ("shutdown"),
+    ("shutdown",),
 ]
+
 
 def check_powershell_deny_command(command: str) -> str | None:
     """忽略大小写检查命令是否包含某条硬拒绝规则的全部关键词。"""
@@ -63,11 +64,12 @@ PERMISSION_RULES = [
         "message": "访问允许的目录之外的文件夹或文件",
     },
     {
-        "tools": ["read_images"],
+        # 同一批只询问一次，拒绝时连允许目录内的文件也不会上传。
+        "tools": ["read_images", "send_file"],
         "check": lambda args, config, context: any(
             is_outside_allowed_dirs(path, config, context) for path in args["paths"]
         ),
-        "message": "图片路径列表包含允许目录之外的文件",
+        "message": "路径列表包含允许目录之外的文件",
     },
     {
         "tools": ["powershell", "glob"],
@@ -119,7 +121,29 @@ async def audit_tool_request(
     tool_name: str, tool_args: dict[str, Any], config: Config, context: ToolContext,
     session: Session, inbound_message: InboundMessage, session_manager: SessionManager,
 ) -> str | None:
-    """依次检查硬拒绝和审批规则，返回拦截反馈或允许执行的 None。"""
+    """依次检查执行条件和审批规则，只有通过后才进入工具执行。
+
+    Args:
+        tool_name (str): 模型请求调用的工具名。
+        tool_args (dict[str, Any]): 已解析的工具参数。
+        config (Config): 提供允许访问的目录。
+        context (ToolContext): 本轮工作目录和可用的回复能力。
+        session (Session): 执行会话，记录待完成的调用和审批状态。
+        inbound_message (InboundMessage): 本轮首条请求。
+        session_manager (SessionManager): 向本轮交互者发送审批请求。
+
+    Returns:
+        str | None: 被拒绝时返回原因，允许执行时返回 None。
+    """
+    if tool_name == "send_file":
+        # 主动任务不应向临时接管者请求文件外发审批。
+        if context.send_attachment is None:
+            return "主动任务不支持发送附件。"
+        # 本批调用在执行前已全部登记。其他调用尚未交回结果时，目标路径上可能仍是旧稿。
+        if len(session.pending_calls) > 1:
+            logger.warning("文件交付需单独执行：session=%s", session.id)
+            return "请先核对其他工具的执行结果，再单独调用一次 send_file 交付成品。本次未发送。"
+
     if tool_name == "powershell":
         feedback = check_powershell_deny_command(str(tool_args.get("command", "")))
         if feedback is not None:

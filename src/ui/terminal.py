@@ -49,7 +49,11 @@ class TerminalClient:
             self.pending.pop(request_id, None)
 
     async def _receive(self) -> None:
-        """唯一的 WebSocket 读取者。主动事件也即时展示，不占用键盘输入。"""
+        """唯一的 WebSocket 读取者。主动事件也即时展示，不占用键盘输入。
+
+        Returns:
+            None: 持续处理连接上的展示事件，同时唤醒等待查询结果的请求。
+        """
         while True:
             event = json.loads(await self.connection.recv())
             request_id = event.get("request_id", "")
@@ -65,6 +69,9 @@ class TerminalClient:
                 self.ui.show_session(event["items"], event["title"])
             elif kind == OutboundType.ITEMS:
                 self.ui.show_items(event["items"])
+            elif kind == OutboundType.ATTACHMENT:
+                attachment = event["attachment"]
+                print(f"[附件] {attachment['name']}  {attachment['path']}")
             elif kind == OutboundType.REQUEST_APPROVAL:
                 self.approvals.add(session_id)
                 print(f"[审批 · 会话 {session_id}] {event['text']}")

@@ -7,7 +7,9 @@ from uuid import uuid4
 from websockets.asyncio.server import Server, ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
-from src.channels.base import Channel, InboundMessage, InboundType, OutboundEvent, OutboundType, ReplyTarget, Submit, TextEvent
+from src.channels.base import (
+    AttachmentEvent, Channel, InboundMessage, InboundType, OutboundEvent, OutboundType, ReplyTarget, Submit, TextEvent,
+)
 
 
 # 终端连接生命周期和协议错误的日志。
@@ -75,8 +77,19 @@ class TerminalChannel(Channel):
         return reply_target in self.connections
 
     async def send(self, reply_target: str, event: OutboundEvent) -> None:
-        """将输出事件序列化为 JSON 后发送给对应终端连接。"""
-        await self.connections[reply_target].send(json.dumps(asdict(event), ensure_ascii=False))
+        """将输出事件序列化为 JSON 后发送给对应终端连接。
+
+        Args:
+            reply_target (str): 本轮请求所在终端的连接标识。
+            event (OutboundEvent): 待展示的事件，附件只展示本地路径。
+
+        Returns:
+            None: 成功写入连接后返回，断开连接时由分发器处理异常。
+        """
+        payload = asdict(event)
+        if isinstance(event, AttachmentEvent):
+            payload["attachment"]["path"] = str(event.attachment.path)
+        await self.connections[reply_target].send(json.dumps(payload, ensure_ascii=False))
 
     async def stop(self) -> None:
         """关闭监听和全部终端连接，等待接收任务退出。"""

@@ -6,6 +6,7 @@ Include:
 - Important context, constraints, or user preferences
 - What remains to be done (clear next steps)
 - Any critical data, examples, or references needed to continue
+- Local paths of attachments still needed, and which outputs have already been delivered or remain unconfirmed
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
 """
@@ -18,6 +19,7 @@ COMPACT_PROMPT_zh = """你正在压缩当前上下文，生成一个检查点。
 - 重要背景、约束条件或用户偏好
 - 尚待完成的工作，并明确下一步该做什么
 - 继续工作所需的关键数据、示例或参考资料
+- 仍需使用的附件和产物的本地路径，区分已交付、未确认和待发送的文件，避免重复发送
 
 请写得简洁、条理清楚，让接手的模型能够顺利继续工作。"""
 

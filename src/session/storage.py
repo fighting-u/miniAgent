@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from src.common.common import to_openai_tool_output
-from src.prompt.developer import automatic_input_text
+from src.prompt.developer import ATTACHMENT_PREFIX, automatic_input_text
 from src.prompt.compact import SUMMARY_PREFIXES
 from src.session.session import Session, SessionTokenUsage
 from src.tools.tool import text_result
@@ -51,7 +51,14 @@ def create(root: Path, session_id: str = "") -> Session:
 
 
 def list_sessions(root: Path) -> list[dict[str, Any]]:
-    """按最近写入时间列出会话，仅读取首条用户问题或主动指令作为列表预览。"""
+    """按最近写入时间列出会话，仅读取首条用户问题或主动指令作为列表预览。
+
+    Args:
+        root (Path): 会话历史根目录。
+
+    Returns:
+        list[dict[str, Any]]: 每条记录含路径、更新时间和预览。附件只展示文件名。
+    """
     sessions = []
     for path in root.glob("*/*/*/*.jsonl"):
         try:
@@ -67,8 +74,12 @@ def list_sessions(root: Path) -> list[dict[str, Any]]:
                     if isinstance(payload, dict) and (payload.get("role") == "user" or automatic is not None):
                         content = automatic if automatic is not None else payload.get("content", "")
                         if isinstance(content, list):
-                            content = " ".join(block.get("text", "") for block in content
-                                               if isinstance(block, dict))
+                            # 列表会发给 QQ，避免把绝对路径和图片数据带入预览。
+                            texts = [block["text"] for block in content if isinstance(block, dict) and block.get("text")]
+                            content = " ".join(
+                                text.partition(" | ")[0] if text.startswith(ATTACHMENT_PREFIX) else text
+                                for text in texts
+                            )
                         preview = " ".join(str(content).split())
                         preview = preview[:40] + ("…" if len(preview) > 40 else "")
                         break
