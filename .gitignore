@@ -10,6 +10,8 @@ logs/
 sessions/
 # 用户提供的附件和本地生成的交付文件由用户自行保留、清理。
 /attachments/
+# 就业记录和原图仅在本地保存。
+/就业信息/
 
 docs/记录.md
 docs/imgs/记录/*
