@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import stat
+import sys
 from datetime import datetime
 from pathlib import Path
 import subprocess
@@ -115,6 +116,10 @@ def run_powershell(command: str, workdir: str | None = None, *, timeout: int,
         roots = dict.fromkeys((*allowed_dirs, context.cwd.resolve(), cwd))
         # TOML 内联表的路径键单独加引号，整个策略作为一个 CLI 参数传递。
         rules = ['":minimal"="read"']  # 为 PowerShell 和子进程开放基础运行环境的读取权限。
+        # 项目 .venv 启动时还需加载基础 Python 目录中的解释器、DLL 和标准库。
+        python_home = Path(sys.base_prefix).resolve()
+        if not any(python_home.is_relative_to(root) for root in roots):
+            rules.append(f'{json.dumps(python_home.as_posix(), ensure_ascii=False)}="read"')
         rules.extend(f'{json.dumps(path.as_posix(), ensure_ascii=False)}="write"' for path in roots)
         codex = resolve_codex_executable()
         with subprocess.Popen(
