@@ -19,13 +19,13 @@ description: 将就业信息追加到固定的 Markdown，保留全部原图。�
 每条记录用 `powershell` 在项目根目录执行一次脚本。若当前目录不同，从会话交付目录 `attachments/outgoing/<会话 ID>` 向上三级找到项目根目录，设为 `workdir`。
 
 ```powershell
-.\.venv\Scripts\python.exe -I -X utf8 .\skills\employment-record\scripts\append_record.py --text '贴主为本硕985的计算机硕士，想留成都。
+.\.venv\Scripts\python.exe -I -X utf8 .\skills\_shared\append_record.py --employment --text '贴主为本硕985的计算机硕士，想留成都。
 - 甲公司，成都后端，年包 N（基准），每周两天加班到 21 点。
 - 乙公司，成都后端，年包 N+2，二面中。' --image '第一张图片的完整路径' --image '第二张图片的完整路径'
 ```
 
 参数用单引号包裹，内部单引号写成两个单引号，多行正文使用实际换行。每张原图传一个 `--image`，纯文字省略图片参数。没有可提炼的文字时可省略 `--text`。
 
-脚本负责北京时间、分隔线、图片复制和相对链接，正文里不用再写。默认追加到项目下的 `就业信息/就业信息.md`，保存目录由脚本顶部的 `RECORD_DIR` 指定。不要用 `write_file` 重写记录。
+脚本负责北京时间、分隔线、图片复制和相对链接，正文里不用再写。使用 `--employment` 追加到项目下的 `就业信息/就业信息.md`，保存目录由脚本顶部的 `EMPLOYMENT_DIR` 指定。不要用 `write_file` 重写记录。
 
 脚本成功后简短回复“已记录”。失败时说明原因，结果不明时先核对文件末尾，避免重复追加。

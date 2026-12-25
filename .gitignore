@@ -12,6 +12,8 @@ sessions/
 /attachments/
 # 就业记录和原图仅在本地保存。
 /就业信息/
+# 个人投资想法和行情截图仅在本地保存。
+/金融记录/
 
 docs/记录.md
 docs/imgs/记录/*
