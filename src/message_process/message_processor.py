@@ -10,6 +10,7 @@ from src.channels.base import (
 from src.compact.compactor import ContextCompactor
 from src.config import Config, MessageAppendMode
 from src.hook.hook import HookManager
+from src.message_process.attachment_buffer import AttachmentBuffer
 from src.message_process.turn_runner import TurnRunner
 from src.session.session import Session, TurnContext, TurnInterrupted, TurnType
 from src.session.session_manager import SessionManager
@@ -45,6 +46,8 @@ class MessageProcessor:
         self.max_concurrent_requests = asyncio.Semaphore(config.max_concurrent_requests)  # 请求并发上限。
         self.requests = requests
         self.closing: bool = False  # 关闭期间阻止已提交但尚未开始的请求启动新轮次。
+        self.attachment_buffer: AttachmentBuffer = AttachmentBuffer()  # 各入口等待正文的附件，首次聊天前也可以暂存。
+
         # todo: 后面应限制，/resume no必须紧跟着/resume出现
         # 各入口最近展示的编号顺序，不随会话更新时间改变。
         self.session_choices: dict[ReplyTarget, list[str]] = {}  
@@ -58,8 +61,22 @@ class MessageProcessor:
             background_tasks=background_tasks,
         )
 
+    def _discard_attachments(self, origin: ReplyTarget, request_id: str) -> None:
+        """会话切换或删除成功后，清除对应入口还没提交的附件。
+
+        Args:
+            origin (ReplyTarget): 受本次会话变更影响的入口。
+            request_id (str): 触发变更的命令请求 ID。
+        """
+        pending = self.attachment_buffer.take(origin)
+        if pending:
+            logger.info("会话变更，清除暂存附件：request=%s channel=%s count=%s",
+                        request_id, origin.channel_id, len(pending))
+
     async def _select_session(self, inbound_message: InboundMessage, session_id: str, title: str) -> None:
         """已有 ID 严格恢复。新窗口仅为终端预分配标识，首次聊天才创建 Session。"""
+        # /new 即使前后都没有会话 ID，也表示放弃当前入口尚未发送的附件。
+        switching = not session_id or session_id != inbound_message.session_id
         if session_id:
             session = self.session_manager.get(session_id)
             if session is None:
@@ -72,6 +89,9 @@ class MessageProcessor:
             items = []
             # 尚未实际聊天的新标识不绑定到磁盘会话，重启后仍为空白。
             self.session_manager.bind(inbound_message.origin, "")
+
+        if switching:
+            self._discard_attachments(inbound_message.origin, inbound_message.request_id)
         inbound_message.session_id = session_id
         await self.session_manager.message_dispatcher.send(
             inbound_message, SessionEvent(type=OutboundType.SESSION, title=title, items=items, model=self.config.model, workdir=str(Path.cwd().resolve()))
@@ -424,7 +444,12 @@ class MessageProcessor:
             raise ValueError("该会话仍有定时任务，请先在该会话中取消所有定时任务，再删除会话。")
         if self.tool_manager.event_manager.list_subscriptions(session_id):
             raise ValueError("该会话仍有事件订阅，请先在该会话中取消所有事件订阅，再删除会话。")
-        self.session_manager.delete(session_id)
+
+        # 同一会话可能被多个入口选中，删除时一并清除这些入口的暂存。
+        removed = self.session_manager.delete(session_id)
+        for origin in removed:
+            self._discard_attachments(origin, inbound_message.request_id)
+
         if session_id == inbound_message.session_id:
             await self._select_session(inbound_message, "", "当前会话已删除，已开启新会话")
         await self.session_manager.message_dispatcher.send(
@@ -501,6 +526,26 @@ class MessageProcessor:
                 await self._send_done(inbound_message)
                 return
 
+    def _accept_user_input(self, message: InboundMessage, session: Session) -> None:
+        """用户聊天通过接收检查后，确定交互入口并合并此前暂存的附件。
+
+        Args:
+            message (InboundMessage): 即将入队或追加的用户正文，可能自带附件。
+            session (Session): 已取得占用的空闲会话，或允许本次输入的忙碌会话。
+        """
+        origin = message.origin
+        if session.active_turn is None:
+            self.session_manager.bind(origin, session.id)
+        elif session.owner is None:
+            session.owner = origin
+
+        # 绑定失败时保留暂存。登记输入后整批附件只跟随本条正文，出队时不再合并。
+        pending = self.attachment_buffer.take(origin)
+        if pending:
+            message.attachments = pending + message.attachments
+            logger.info("正文合并暂存附件：request=%s pending=%s total=%s",
+                        message.request_id, len(pending), len(message.attachments))
+
     async def _accept_busy_input(self, message: InboundMessage, session: Session) -> bool:
         """忙碌会话沿用已有消费者。只有成功登记的普通输入可以接管后台交互。
 
@@ -546,8 +591,9 @@ class MessageProcessor:
             return False
 
         # 接管到实际登记输入之间不让出控制权。
-        if not automatic and session.owner is None:
-            session.owner = message.origin
+        if not automatic:
+            self._accept_user_input(message, session)
+
         if steer:
             await self._steer(message, session)
             return False
@@ -593,7 +639,7 @@ class MessageProcessor:
                 return False
             try:
                 if not automatic:
-                    self.session_manager.bind(inbound_message.origin, session.id)
+                    self._accept_user_input(inbound_message, session)
                 # 原先计划在这里用 while 处理 queue，统一交给消费循环，手动压缩后也能复用。
                 session.queued_inputs.append(inbound_message)
                 await self._run_queued(session)
@@ -621,7 +667,9 @@ class MessageProcessor:
             self.session_manager.release_session_lock(session)
 
     async def process_message(self, inbound_message: InboundMessage) -> bool:
-        """先分发命令，再处理聊天与审批。命令和入队请求自行结束，其余请求在此发送 DONE。
+        """暂存纯附件，含正文的消息先分发命令，再处理聊天与审批。
+
+        命令和入队请求自行结束，其余请求在此发送 DONE。
 
         Args:
             inbound_message (InboundMessage): 渠道提交的完整输入，允许只有附件。
@@ -648,12 +696,23 @@ class MessageProcessor:
                     await self._list_sessions(inbound_message)
                 case InboundType.CHAT if inbound_message.input or inbound_message.attachments:
                     if inbound_message.source == InputSource.USER:
+                        # 纯附件不创建会话，直接由 finally 发送 DONE，释放本条消息的回复凭据。
+                        if not inbound_message.input:
+                            count = self.attachment_buffer.stage(inbound_message.origin, inbound_message.attachments)
+                            logger.info("暂存附件，等待正文：request=%s total=%s", inbound_message.request_id, count)
+                            return True
+
                         # 命令和普通聊天共用入口选择，主动任务 new 的空 ID 不参与绑定查询。
                         if inbound_message.channel_id not in self.session_manager.terminal_ids:
                             inbound_message.session_id = self.session_manager.bindings.get(inbound_message.origin, "")
+
                         # 附件说明属于聊天正文，即便内容恰好为 /delete 也不执行命令。
-                        if not inbound_message.attachments:
+                        if inbound_message.attachments:
+                            # 创建会话前检查累计上限，暂存只在正文获准入队或追加时取走。
+                            self.attachment_buffer.check_addition(inbound_message.origin, inbound_message.attachments)
+                        else:
                             done_managed = await self._try_command(inbound_message)
+
                     if not done_managed:
                         done_managed = await self._chat(inbound_message)
             return True

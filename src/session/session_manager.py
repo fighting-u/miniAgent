@@ -437,8 +437,15 @@ class SessionManager:
         session.token_usage = loaded.token_usage
         session.summary_index = loaded.summary_index
 
-    def delete(self, del_session_id: str) -> None:
-        """删除没有执行中任务的会话，并清除所有指向该会话的持久化绑定。"""
+    def delete(self, del_session_id: str) -> list[ReplyTarget]:
+        """删除没有执行中任务的会话，并清除所有指向该会话的持久化绑定。
+
+        Args:
+            del_session_id (str): 要删除的会话 ID。
+
+        Returns:
+            list[ReplyTarget]: 本次解除绑定的入口，供调用方清理对应的临时状态。
+        """
         session = self.get(del_session_id)
         if session is None:
             raise ValueError("会话不存在或已删除。")
@@ -457,3 +464,4 @@ class SessionManager:
             self._write_mapping(self.defaults_path, defaults)
             self.terminal_defaults = defaults
         logger.info("已删除会话：%s", del_session_id)
+        return removed
